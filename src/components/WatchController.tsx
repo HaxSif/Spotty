@@ -1,6 +1,8 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { App as CapacitorApp } from '@capacitor/app';
 import {
   ChevronLeft,
+  ChevronRight,
   Heart,
   Laptop,
   ListMusic,
@@ -25,6 +27,7 @@ import type {
   DisplayShape,
   PlaybackDevice,
   PlaybackState,
+  PlaylistSummary,
   TrackItem,
   WatchScreen,
 } from '../types';
@@ -39,8 +42,18 @@ interface WatchControllerProps {
   likedLoading: boolean;
   likedLoadingMore: boolean;
   likedHasMore: boolean;
+  playlists: PlaylistSummary[];
+  playlistsLoading: boolean;
+  playlistsNeedsReconnect: boolean;
+  playlistTracks: TrackItem[];
+  playlistTotal: number;
+  playlistTracksLoading: boolean;
+  playlistTracksLoadingMore: boolean;
+  playlistHasMore: boolean;
   searchResults: TrackItem[];
   searchLoading: boolean;
+  searchError: string | null;
+  volumeError: string | null;
   isNativeApp?: boolean;
   isLiveMode: boolean;
   isConnecting: boolean;
@@ -59,7 +72,7 @@ interface WatchControllerProps {
   onToggleLike: () => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
-  onSelectTrack: (track: TrackItem, upcomingTracks?: TrackItem[]) => void;
+  onSelectTrack: (track: TrackItem, upcomingTracks?: TrackItem[], contextUri?: string) => void;
   onTransferDevice: (deviceId: string) => void;
   onConnectSpotify: () => void;
   onDisconnectSpotify: () => void;
@@ -67,6 +80,9 @@ interface WatchControllerProps {
   onRefreshQueue: () => void;
   onRefreshLiked: () => void;
   onLoadMoreLiked: () => void;
+  onRefreshPlaylists: () => void;
+  onOpenPlaylist: (playlistId: string) => void;
+  onLoadMorePlaylistTracks: (playlistId: string) => void;
   onSearchTracks: (query: string) => void;
   onClearSearch: () => void;
 }
@@ -82,6 +98,14 @@ function formatTime(ms: number): string {
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   return `${minutes}:${seconds.toString().padStart(2, '0')}`;
+}
+
+function formatClock12h(date: Date): string {
+  const rawHours = date.getHours();
+  const period = rawHours >= 12 ? 'PM' : 'AM';
+  const hours = rawHours % 12 || 12;
+  const minutes = date.getMinutes().toString().padStart(2, '0');
+  return `${hours}:${minutes} ${period}`;
 }
 
 function getDeviceIcon(type: string) {
@@ -115,8 +139,18 @@ export function WatchController({
   likedLoading,
   likedLoadingMore,
   likedHasMore,
+  playlists,
+  playlistsLoading,
+  playlistsNeedsReconnect,
+  playlistTracks,
+  playlistTotal,
+  playlistTracksLoading,
+  playlistTracksLoadingMore,
+  playlistHasMore,
   searchResults,
   searchLoading,
+  searchError,
+  volumeError,
   isNativeApp = false,
   isLiveMode,
   isConnecting,
@@ -143,33 +177,126 @@ export function WatchController({
   onRefreshQueue,
   onRefreshLiked,
   onLoadMoreLiked,
+  onRefreshPlaylists,
+  onOpenPlaylist,
+  onLoadMorePlaylistTracks,
   onSearchTracks,
   onClearSearch,
 }: WatchControllerProps) {
   const [screen, setScreen] = useState<WatchScreen>('player');
-  const [libraryTab, setLibraryTab] = useState<'liked' | 'queue'>('liked');
+  const [libraryTab, setLibraryTab] = useState<'playlists' | 'queue'>('playlists');
+  const [activePlaylistView, setActivePlaylistView] = useState<'liked' | PlaylistSummary | null>(null);
+  const [showExitConfirm, setShowExitConfirm] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [clockText, setClockText] = useState(() =>
-    new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
-  );
+  const [clockText, setClockText] = useState(() => formatClock12h(new Date()));
   const [showVolumeHud, setShowVolumeHud] = useState(false);
   const [showRemaining, setShowRemaining] = useState(false);
 
   const hudTimeoutRef = useRef<number | null>(null);
   const seekBarRef = useRef<HTMLDivElement | null>(null);
+  const volumeBarRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const preMuteVolumeRef = useRef<number>(65);
+  const swipeStartRef = useRef<{ x: number; y: number; width: number; height: number; fromEdge: boolean } | null>(null);
 
-  // Update digital watch clock every 15s (low CPU/battery)
+  // Update 12-hour digital watch clock every 15s (low CPU/battery)
   useEffect(() => {
     const updateClock = () => {
-      setClockText(
-        new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
-      );
+      setClockText(formatClock12h(new Date()));
     };
     const timer = window.setInterval(updateClock, 15_000);
     return () => window.clearInterval(timer);
   }, []);
+
+  // Unified Back navigation handler (hardware back button, edge-swipe back, and middle-left button)
+  const handleBack = useCallback(() => {
+    if (showExitConfirm) {
+      setShowExitConfirm(false);
+      return;
+    }
+    if (aodMode) {
+      onExitAod();
+      return;
+    }
+    if (screen === 'queue' && libraryTab === 'playlists' && activePlaylistView !== null) {
+      setActivePlaylistView(null);
+      return;
+    }
+    if (screen !== 'player') {
+      setScreen('player');
+      return;
+    }
+    setShowExitConfirm(true);
+  }, [activePlaylistView, aodMode, libraryTab, onExitAod, screen, showExitConfirm]);
+
+  const handleBackRef = useRef(handleBack);
+  useEffect(() => {
+    handleBackRef.current = handleBack;
+  }, [handleBack]);
+
+  // Android hardware Back button & system Back gesture via Capacitor App plugin
+  useEffect(() => {
+    if (!isNativeApp) return;
+    const listenerPromise = CapacitorApp.addListener('backButton', () => {
+      handleBackRef.current();
+    });
+    return () => {
+      void listenerPromise.then((handle) => handle.remove());
+    };
+  }, [isNativeApp]);
+
+  // Desktop Escape key mirrors Android Back for easy preview testing
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        handleBackRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Touch left-edge swipe-right back gesture (works at any CSS scale on Android 8.0 watch)
+  const handleContainerTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) {
+      swipeStartRef.current = null;
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    if (target && target.closest('[data-no-swipe="true"]')) {
+      swipeStartRef.current = null;
+      return;
+    }
+    const touch = e.touches[0];
+    const rect = e.currentTarget.getBoundingClientRect();
+    const relX = touch.clientX - rect.left;
+    swipeStartRef.current = {
+      x: touch.clientX,
+      y: touch.clientY,
+      width: rect.width || SIZE,
+      height: rect.height || SIZE,
+      fromEdge: relX <= (rect.width || SIZE) * 0.24,
+    };
+  };
+
+  const handleContainerTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    const start = swipeStartRef.current;
+    swipeStartRef.current = null;
+    if (!start || !start.fromEdge || e.changedTouches.length !== 1) return;
+    const touch = e.changedTouches[0];
+    const dx = touch.clientX - start.x;
+    const dy = Math.abs(touch.clientY - start.y);
+    if (dx >= start.width * 0.16 && dy < start.height * 0.18 && dx > dy * 1.4) {
+      handleBack();
+    }
+  };
+
+  const handleConfirmExit = () => {
+    setShowExitConfirm(false);
+    if (isNativeApp) {
+      void CapacitorApp.exitApp();
+    }
+  };
 
   // Debounced live Spotify search
   useEffect(() => {
@@ -205,7 +332,7 @@ export function WatchController({
 
   // Rotary bezel / mouse wheel adjusts volume from Now Playing or Volume view
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (screen === 'queue' || screen === 'devices' || screen === 'search') return;
+    if (screen === 'queue' || screen === 'devices' || screen === 'search' || showExitConfirm) return;
     e.preventDefault();
     const step = e.deltaY < 0 ? 5 : -5;
     onAdjustVolume(step);
@@ -227,10 +354,21 @@ export function WatchController({
     return playback.device?.name || 'Phone / Spotify';
   }, [devices, playback.device?.name]);
 
+  const activeDeviceObj = useMemo(() => {
+    return (
+      devices.find((d) => d.isActive) ||
+      playback.device ||
+      devices.find((d) => d.type.toLowerCase() === 'smartphone') ||
+      devices[0] ||
+      null
+    );
+  }, [devices, playback.device]);
+
   const handleSeekPointer = (clientX: number) => {
     const el = seekBarRef.current;
     if (!el || !playback.track.durationMs) return;
     const rect = el.getBoundingClientRect();
+    if (!rect.width) return;
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     onSeek(ratio * playback.track.durationMs);
   };
@@ -247,8 +385,37 @@ export function WatchController({
   };
 
   const handleSeekTouch = (e: React.TouchEvent<HTMLDivElement>) => {
+    e.stopPropagation();
     if (e.touches[0]) {
       handleSeekPointer(e.touches[0].clientX);
+    }
+  };
+
+  // Custom touch-accurate Volume slider (reliable inside CSS transform: scale on Android 8.0 WebView)
+  const handleVolumePointer = (clientX: number) => {
+    const el = volumeBarRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (!rect.width) return;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    onSetVolume(Math.round(ratio * 100));
+  };
+
+  const handleVolumeMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    handleVolumePointer(e.clientX);
+    const onMove = (ev: MouseEvent) => handleVolumePointer(ev.clientX);
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const handleVolumeTouch = (e: React.TouchEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (e.touches[0]) {
+      handleVolumePointer(e.touches[0].clientX);
     }
   };
 
@@ -272,10 +439,12 @@ export function WatchController({
       ? describeArc(SIZE / 2, SIZE / 2, VOL_ARC_RADIUS, volFillAngle, volEndAngle)
       : '';
 
-  const openLibrary = (tab: 'liked' | 'queue' = 'liked') => {
+  const openLibrary = (tab: 'playlists' | 'queue' = 'playlists') => {
     setLibraryTab(tab);
+    setActivePlaylistView(null);
     onRefreshDevices();
-    if (tab === 'liked') {
+    if (tab === 'playlists') {
+      onRefreshPlaylists();
       onRefreshLiked();
     } else {
       onRefreshQueue();
@@ -293,11 +462,18 @@ export function WatchController({
     setScreen('devices');
   };
 
+  const openVolume = () => {
+    onRefreshDevices();
+    setScreen('volume');
+  };
+
   const shapeRadiusClass = shape === 'round' ? 'rounded-full' : 'rounded-[44px]';
 
   return (
     <div
       onWheel={handleWheel}
+      onTouchStart={handleContainerTouchStart}
+      onTouchEnd={handleContainerTouchEnd}
       role="region"
       aria-label="466 by 466 Android Spotify Controller"
       className={`relative w-[466px] h-[466px] bg-black text-[#F5F7FA] overflow-hidden select-none touch-manipulation ${shapeRadiusClass}`}
@@ -314,7 +490,7 @@ export function WatchController({
             className="absolute inset-0"
             style={{
               background:
-                'radial-gradient(circle at 50% 42%, rgba(0,0,0,0.48) 0%, rgba(0,0,0,0.86) 62%, #000000 100%)',
+                'radial-gradient(circle at 50% 42%, rgba(0,0,0,0.5) 0%, rgba(0,0,0,0.88) 62%, #000000 100%)',
             }}
           />
         </div>
@@ -327,6 +503,7 @@ export function WatchController({
           height={SIZE}
           viewBox={`0 0 ${SIZE} ${SIZE}`}
           className="pointer-events-none absolute inset-0 z-20 -rotate-90"
+          style={{ transform: 'rotate(-90deg)' }}
           aria-hidden="true"
         >
           <circle
@@ -388,7 +565,10 @@ export function WatchController({
               />
             )}
           </svg>
-          <div className="absolute right-[34px] top-1/2 -translate-y-1/2 bg-black/90 border border-white/12 px-2.5 py-1.5 rounded-xl font-mono tabular-nums text-[14px] font-semibold text-white">
+          <div
+            className="absolute right-[34px] bg-black/90 border border-white/12 px-2.5 py-1.5 rounded-xl font-mono tabular-nums text-[14px] font-semibold text-white"
+            style={{ top: '50%', transform: 'translateY(-50%)' }}
+          >
             {playback.volumePercent}%
           </div>
         </div>
@@ -408,6 +588,54 @@ export function WatchController({
         </div>
       )}
 
+      {/* MIDDLE-LEFT BACK BUTTON (Positioned at the widest horizontal chord so it NEVER clips on round screens) */}
+      {!aodMode && screen !== 'player' && !showExitConfirm && (
+        <button
+          type="button"
+          onClick={handleBack}
+          aria-label="Go back"
+          className="absolute left-[14px] z-30 w-[42px] h-[42px] rounded-full bg-[#161A20]/95 hover:bg-[#232933] border border-white/20 shadow-[0_4px_14px_rgba(0,0,0,0.8)] flex items-center justify-center text-white active:scale-90 transition-transform"
+          style={{ top: '50%', transform: 'translateY(-50%)' }}
+        >
+          <ChevronLeft className="w-5 h-5" />
+        </button>
+      )}
+
+      {/* EXIT CONFIRMATION POPUP (Triggered by Back gesture / hardware Back on Home screen) */}
+      {showExitConfirm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="exit-dialog-title"
+          className="absolute inset-0 z-50 bg-black/88 flex items-center justify-center px-[56px]"
+        >
+          <div className="w-full max-w-[290px] rounded-3xl bg-[#15181E] border border-white/15 p-6 text-center shadow-[0_18px_44px_rgba(0,0,0,0.9)]">
+            <h2 id="exit-dialog-title" className="text-[18px] font-bold text-white">
+              Exit Pulse 466?
+            </h2>
+            <p className="mt-2 text-[13px] text-[#9AA2AE] leading-relaxed">
+              Spotify playback on your phone will continue running.
+            </p>
+            <div className="mt-5 grid grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => setShowExitConfirm(false)}
+                className="min-h-[46px] rounded-2xl bg-white/[0.1] hover:bg-white/[0.16] text-[13px] font-semibold text-white active:scale-95 transition-colors"
+              >
+                Stay
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmExit}
+                className="min-h-[46px] rounded-2xl bg-[#1DB954] hover:bg-[#1ED760] text-[13px] font-semibold text-black active:scale-95 transition-colors"
+              >
+                Exit
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ALWAYS-ON DISPLAY (AOD) LOW-POWER VIEW */}
       {aodMode ? (
         <div
@@ -420,13 +648,13 @@ export function WatchController({
           aria-label="Wake display from Always-On mode"
           className="relative z-10 w-full h-full flex flex-col items-center justify-center px-[64px] text-center cursor-pointer"
         >
-          <span className="font-mono tabular-nums text-[56px] font-normal tracking-tight text-white/90 leading-none">
+          <span className="font-mono tabular-nums text-[44px] font-normal tracking-tight text-white/90 leading-none">
             {clockText}
           </span>
           <p className="mt-5 text-[18px] font-semibold text-white/80 truncate max-w-[300px]">
             {playback.track.title}
           </p>
-          <p className="mt-1 text-[14px] text-white/45 truncate max-w-[260px]">
+          <p className="mt-1.5 text-[14px] text-white/45 truncate max-w-[260px]">
             {playback.track.artist}
           </p>
           <button
@@ -448,11 +676,11 @@ export function WatchController({
         </div>
       ) : (
         <div className="relative z-10 w-full h-full flex flex-col">
-          {/* SCREEN 1: NOW PLAYING */}
+          {/* SCREEN 1: NOW PLAYING (Centered circular layout with balanced breathing space) */}
           {screen === 'player' && (
-            <div className="w-full h-full flex flex-col justify-between pt-[26px] pb-[30px]">
-              {/* Top Curve Header: Digital Clock & Source */}
-              <div className="flex items-center justify-center gap-2 text-[13px] tracking-[0.01em]">
+            <div className="w-full h-full flex flex-col justify-between pt-[22px] pb-[24px]">
+              {/* Top Curve Header: 12-Hour Digital Clock & Source */}
+              <div className="flex items-center justify-center space-x-2 text-[12px] tracking-[0.01em]">
                 <span className="font-mono tabular-nums font-semibold text-[#F5F7FA]">
                   {clockText}
                 </span>
@@ -464,39 +692,37 @@ export function WatchController({
                 </span>
               </div>
 
-              {/* Track Info Lockup */}
-              <div className="px-[54px] flex items-center gap-3.5 mt-1">
-                <div className="w-[62px] h-[62px] rounded-2xl overflow-hidden shrink-0 ring-1 ring-white/12">
+              {/* Centered Track Info Stack (Album Art + Title + Artist + Time with generous spacing) */}
+              <div className="px-[56px] flex flex-col items-center text-center">
+                <div className="w-[62px] h-[62px] rounded-2xl overflow-hidden shrink-0 ring-1 ring-white/15 shadow-[0_6px_18px_rgba(0,0,0,0.65)]">
                   <AlbumArt
                     src={playback.track.artworkUrl}
                     alt={`${playback.track.title} cover art`}
                     className="w-full h-full"
                   />
                 </div>
-                <div className="min-w-0 flex-1">
-                  <h1 className="text-[20px] font-bold leading-snug text-white truncate tracking-[0.01em]">
-                    {playback.track.title}
-                  </h1>
-                  <p className="text-[14px] font-medium text-[#B0B8C4] truncate mt-0.5">
-                    {playback.track.artist}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => setShowRemaining((prev) => !prev)}
-                    className="mt-1 font-mono tabular-nums text-[12px] text-[#8A93A2] hover:text-white transition-colors"
-                    title="Toggle elapsed or remaining time"
-                  >
-                    {formatTime(playback.progressMs)}
-                    <span className="mx-1.5 text-white/30">/</span>
-                    {showRemaining
-                      ? `-${formatTime(Math.max(0, playback.track.durationMs - playback.progressMs))}`
-                      : formatTime(playback.track.durationMs)}
-                  </button>
-                </div>
+                <h1 className="mt-3 text-[18px] font-bold leading-snug text-white truncate max-w-[300px] tracking-[0.01em]">
+                  {playback.track.title}
+                </h1>
+                <p className="mt-1.5 text-[13px] font-medium text-[#B0B8C4] truncate max-w-[270px]">
+                  {playback.track.artist}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowRemaining((prev) => !prev)}
+                  className="mt-2 font-mono tabular-nums text-[12px] text-[#8E96A4] hover:text-white transition-colors"
+                  title="Toggle elapsed or remaining time"
+                >
+                  {formatTime(playback.progressMs)}
+                  <span className="mx-1.5 text-white/30">/</span>
+                  {showRemaining
+                    ? `-${formatTime(Math.max(0, playback.track.durationMs - playback.progressMs))}`
+                    : formatTime(playback.track.durationMs)}
+                </button>
               </div>
 
               {/* Interactive Touch Seek Bar */}
-              <div className="px-[58px]">
+              <div className="px-[62px]" data-no-swipe="true">
                 <div
                   ref={seekBarRef}
                   role="slider"
@@ -512,7 +738,7 @@ export function WatchController({
                     if (e.key === 'ArrowRight') onSeek(playback.progressMs + 10_000);
                     if (e.key === 'ArrowLeft') onSeek(playback.progressMs - 10_000);
                   }}
-                  className="h-[28px] flex items-center cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954] rounded-full"
+                  className="h-[24px] flex items-center cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954] rounded-full"
                 >
                   <div className="relative w-full h-[5px] rounded-full bg-white/15 overflow-visible">
                     <div
@@ -520,34 +746,38 @@ export function WatchController({
                       style={{ width: `${progressRatio * 100}%` }}
                     />
                     <div
-                      className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-[13px] h-[13px] rounded-full bg-white shadow-md transition-transform group-hover:scale-110"
-                      style={{ left: `${progressRatio * 100}%` }}
+                      className="absolute w-[13px] h-[13px] rounded-full bg-white shadow-md"
+                      style={{
+                        left: `${progressRatio * 100}%`,
+                        top: '50%',
+                        transform: 'translate(-50%, -50%)',
+                      }}
                     />
                   </div>
                 </div>
               </div>
 
               {/* Primary Ergonomic Thumb Transport Controls */}
-              <div className="flex items-center justify-center gap-6 px-[30px]">
+              <div className="flex items-center justify-center space-x-6 px-[34px]">
                 <button
                   type="button"
                   onClick={onPrevious}
                   aria-label="Previous track"
-                  className="w-[64px] h-[64px] rounded-full bg-white/[0.09] hover:bg-white/[0.16] active:scale-90 text-white flex items-center justify-center transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954]"
+                  className="w-[56px] h-[56px] rounded-full bg-white/[0.09] hover:bg-white/[0.16] active:scale-90 text-white flex items-center justify-center transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954]"
                 >
-                  <SkipBack className="w-7 h-7 fill-current" />
+                  <SkipBack className="w-6 h-6 fill-current" />
                 </button>
 
                 <button
                   type="button"
                   onClick={onTogglePlay}
                   aria-label={playback.isPlaying ? 'Pause' : 'Play'}
-                  className="w-[88px] h-[88px] rounded-full bg-[#1DB954] hover:bg-[#1ED760] active:scale-92 text-black flex items-center justify-center shadow-[0_8px_28px_rgba(29,185,84,0.34)] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                  className="w-[74px] h-[74px] rounded-full bg-[#1DB954] hover:bg-[#1ED760] active:scale-92 text-black flex items-center justify-center shadow-[0_8px_24px_rgba(29,185,84,0.34)] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                 >
                   {playback.isPlaying ? (
-                    <Pause className="w-9 h-9 fill-current" />
+                    <Pause className="w-8 h-8 fill-current" />
                   ) : (
-                    <Play className="w-9 h-9 fill-current translate-x-0.5" />
+                    <Play className="w-8 h-8 fill-current translate-x-0.5" />
                   )}
                 </button>
 
@@ -555,28 +785,28 @@ export function WatchController({
                   type="button"
                   onClick={onNext}
                   aria-label="Next track"
-                  className="w-[64px] h-[64px] rounded-full bg-white/[0.09] hover:bg-white/[0.16] active:scale-90 text-white flex items-center justify-center transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954]"
+                  className="w-[56px] h-[56px] rounded-full bg-white/[0.09] hover:bg-white/[0.16] active:scale-90 text-white flex items-center justify-center transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954]"
                 >
-                  <SkipForward className="w-7 h-7 fill-current" />
+                  <SkipForward className="w-6 h-6 fill-current" />
                 </button>
               </div>
 
-              {/* Lower Secondary Arc Controls (5x 46px targets within 262px safe circular chord) */}
-              <div className="flex items-center justify-center gap-2 px-[56px]">
+              {/* Lower Secondary Arc Controls (5x 44px targets inside circular safe chord) */}
+              <div className="flex items-center justify-center space-x-2.5 px-[56px]">
                 <button
                   type="button"
                   onClick={onToggleLike}
                   aria-label={playback.isLiked ? 'Remove from Liked Songs' : 'Save to Liked Songs'}
                   aria-pressed={playback.isLiked}
                   title="Like track"
-                  className={`w-[46px] h-[46px] rounded-full flex items-center justify-center active:scale-90 transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954] ${
+                  className={`w-[44px] h-[44px] rounded-full flex items-center justify-center active:scale-90 transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954] ${
                     playback.isLiked
                       ? 'bg-[#1DB954]/18 text-[#1DB954]'
                       : 'bg-white/[0.07] text-[#C2C9D4] hover:bg-white/[0.13] hover:text-white'
                   }`}
                 >
                   <Heart
-                    className={`w-[20px] h-[20px] ${playback.isLiked ? 'fill-current' : ''}`}
+                    className={`w-[19px] h-[19px] ${playback.isLiked ? 'fill-current' : ''}`}
                   />
                 </button>
 
@@ -585,32 +815,32 @@ export function WatchController({
                   onClick={openSearch}
                   aria-label="Search tracks"
                   title="Search Spotify"
-                  className="w-[46px] h-[46px] rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-[#C2C9D4] hover:text-white flex items-center justify-center active:scale-90 transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954]"
+                  className="w-[44px] h-[44px] rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-[#C2C9D4] hover:text-white flex items-center justify-center active:scale-90 transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954]"
                 >
-                  <Search className="w-[20px] h-[20px]" />
+                  <Search className="w-[19px] h-[19px]" />
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => openLibrary('liked')}
-                  aria-label="Liked Songs and Queue"
-                  title="Liked Songs & Queue"
-                  className="w-[46px] h-[46px] rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-[#C2C9D4] hover:text-white flex items-center justify-center active:scale-90 transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954]"
+                  onClick={() => openLibrary('playlists')}
+                  aria-label="Playlists and Queue"
+                  title="Playlists & Queue"
+                  className="w-[44px] h-[44px] rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-[#C2C9D4] hover:text-white flex items-center justify-center active:scale-90 transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954]"
                 >
-                  <ListMusic className="w-[20px] h-[20px]" />
+                  <ListMusic className="w-[19px] h-[19px]" />
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => setScreen('volume')}
+                  onClick={openVolume}
                   aria-label={`Volume ${playback.volumePercent} percent`}
                   title="Volume"
-                  className="w-[46px] h-[46px] rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-[#C2C9D4] hover:text-white flex items-center justify-center active:scale-90 transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954]"
+                  className="w-[44px] h-[44px] rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-[#C2C9D4] hover:text-white flex items-center justify-center active:scale-90 transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954]"
                 >
                   {playback.volumePercent === 0 ? (
-                    <VolumeX className="w-[20px] h-[20px]" />
+                    <VolumeX className="w-[19px] h-[19px]" />
                   ) : (
-                    <Volume2 className="w-[20px] h-[20px]" />
+                    <Volume2 className="w-[19px] h-[19px]" />
                   )}
                 </button>
 
@@ -619,14 +849,14 @@ export function WatchController({
                   onClick={openDevices}
                   aria-label="Devices and playback options"
                   title="Devices & Modes"
-                  className="w-[46px] h-[46px] rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-[#C2C9D4] hover:text-white flex items-center justify-center active:scale-90 transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954]"
+                  className="w-[44px] h-[44px] rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-[#C2C9D4] hover:text-white flex items-center justify-center active:scale-90 transition-[transform,background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954]"
                 >
-                  <Smartphone className="w-[20px] h-[20px]" />
+                  <Smartphone className="w-[19px] h-[19px]" />
                 </button>
               </div>
 
               {/* Bottom Output Device Anchor */}
-              <div className="flex justify-center px-[92px]">
+              <div className="flex justify-center px-[96px]">
                 <button
                   type="button"
                   onClick={() => {
@@ -636,7 +866,7 @@ export function WatchController({
                       openDevices();
                     }
                   }}
-                  className={`min-h-[30px] px-3 text-[12px] font-medium truncate max-w-[230px] transition-colors ${
+                  className={`min-h-[26px] px-3 text-[12px] font-medium truncate max-w-[230px] transition-colors ${
                     isNativeApp && !isLiveMode
                       ? 'text-[#1DB954] hover:text-[#1ED760]'
                       : 'text-[#9AA2AE] hover:text-white'
@@ -656,143 +886,310 @@ export function WatchController({
             </div>
           )}
 
-          {/* SCREEN 2: LIKED SONGS & QUEUE */}
+          {/* SCREEN 2: PLAYLISTS (with Liked Songs pinned on top) & QUEUE */}
           {screen === 'queue' && (
-            <div className="w-full h-full flex flex-col pt-[22px] pb-[24px]">
-              <div className="flex items-center justify-center relative px-[68px] pb-2.5">
-                <button
-                  type="button"
-                  onClick={() => setScreen('player')}
-                  aria-label="Back to player"
-                  className="absolute left-[64px] w-[44px] h-[44px] rounded-full bg-white/[0.09] hover:bg-white/[0.16] flex items-center justify-center text-white active:scale-90 transition-transform"
-                >
-                  <ChevronLeft className="w-5 h-5" />
-                </button>
-
-                {/* Segmented Tab Switcher: Liked | Queue */}
-                <div className="flex items-center p-1 rounded-xl bg-white/[0.08]">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLibraryTab('liked');
-                      onRefreshLiked();
-                    }}
-                    className={`min-h-[34px] px-3.5 rounded-lg text-[12px] font-semibold transition-colors whitespace-nowrap ${
-                      libraryTab === 'liked'
-                        ? 'bg-[#1DB954] text-black'
-                        : 'text-[#B8C0CC] hover:text-white'
-                    }`}
-                  >
-                    Liked
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLibraryTab('queue');
-                      onRefreshQueue();
-                    }}
-                    className={`min-h-[34px] px-3.5 rounded-lg text-[12px] font-semibold transition-colors whitespace-nowrap ${
-                      libraryTab === 'queue'
-                        ? 'bg-[#1DB954] text-black'
-                        : 'text-[#B8C0CC] hover:text-white'
-                    }`}
-                  >
-                    Queue
-                  </button>
+            <div className="w-full h-full flex flex-col pt-[26px] pb-[24px]">
+              {/* Centered Top Header: Tabs (when on root) or Active Playlist Title (when inside Liked/Playlist) */}
+              {libraryTab === 'playlists' && activePlaylistView !== null ? (
+                <div className="text-center px-[76px] pb-2.5">
+                  <h2 className="text-[15px] font-bold text-white truncate">
+                    {activePlaylistView === 'liked' ? 'Liked Songs' : activePlaylistView.name}
+                  </h2>
+                  <p className="mt-0.5 text-[11px] text-[#8E96A4] truncate">
+                    <span className="font-mono tabular-nums">
+                      {activePlaylistView === 'liked' ? likedTotal : playlistTotal}
+                    </span>{' '}
+                    tracks
+                    <span className="mx-1.5 text-white/30">·</span>
+                    <span>{targetDeviceLabel}</span>
+                  </p>
                 </div>
-              </div>
-
-              <div className="text-center pb-2 px-[76px] text-[11px] text-[#8E96A4] truncate">
-                {libraryTab === 'liked' ? (
-                  <>
-                    <span className="font-mono tabular-nums">{likedTotal}</span> saved
-                    <span className="mx-1.5 text-white/30">·</span>
-                    <span>{targetDeviceLabel}</span>
-                  </>
-                ) : (
-                  <>
-                    <span className="font-mono tabular-nums">{queue.length}</span> up next
-                    <span className="mx-1.5 text-white/30">·</span>
-                    <span>{targetDeviceLabel}</span>
-                  </>
-                )}
-              </div>
-
-              <div className="watch-scroll flex-1 overflow-y-auto px-[44px] pb-[52px] space-y-2">
-                {libraryTab === 'liked' ? (
-                  likedLoading && likedTracks.length === 0 ? (
-                    <div className="py-12 flex flex-col items-center justify-center gap-2 text-[#9AA2AE]">
-                      <Loader2 className="w-5 h-5 animate-spin text-[#1DB954]" />
-                      <span className="text-[12px]">Loading Liked Songs...</span>
+              ) : (
+                <>
+                  <div className="flex items-center justify-center px-[76px] pb-2">
+                    <div className="flex items-center p-1 rounded-xl bg-white/[0.08]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLibraryTab('playlists');
+                          setActivePlaylistView(null);
+                          onRefreshPlaylists();
+                          onRefreshLiked();
+                        }}
+                        className={`min-h-[34px] px-3.5 rounded-lg text-[12px] font-semibold transition-colors whitespace-nowrap ${
+                          libraryTab === 'playlists'
+                            ? 'bg-[#1DB954] text-black'
+                            : 'text-[#B8C0CC] hover:text-white'
+                        }`}
+                      >
+                        Playlists
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLibraryTab('queue');
+                          setActivePlaylistView(null);
+                          onRefreshQueue();
+                        }}
+                        className={`min-h-[34px] px-3.5 rounded-lg text-[12px] font-semibold transition-colors whitespace-nowrap ${
+                          libraryTab === 'queue'
+                            ? 'bg-[#1DB954] text-black'
+                            : 'text-[#B8C0CC] hover:text-white'
+                        }`}
+                      >
+                        Queue
+                      </button>
                     </div>
-                  ) : likedTracks.length === 0 ? (
-                    <div className="py-10 px-4 text-center text-[12px] text-[#9AA2AE]">
-                      {isLiveMode
-                        ? 'No Liked Songs found in your Spotify library.'
-                        : 'Tap the heart on a track or connect Spotify to browse your Liked Songs.'}
-                    </div>
-                  ) : (
+                  </div>
+                  <div className="text-center pb-2 px-[76px] text-[11px] text-[#8E96A4] truncate">
+                    {libraryTab === 'playlists' ? (
+                      <>
+                        <span className="font-mono tabular-nums">{playlists.length + 1}</span> collections
+                        <span className="mx-1.5 text-white/30">·</span>
+                        <span>{targetDeviceLabel}</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="font-mono tabular-nums">{queue.length}</span> up next
+                        <span className="mx-1.5 text-white/30">·</span>
+                        <span>{targetDeviceLabel}</span>
+                      </>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {/* Scrollable List (Extra left padding pl-[64px] clears the Middle-Left Back button cleanly) */}
+              <div className="watch-scroll flex-1 overflow-y-auto pl-[64px] pr-[38px] pb-[56px] space-y-2">
+                {libraryTab === 'playlists' ? (
+                  activePlaylistView === null ? (
                     <>
-                      {likedTracks.map((item, idx) => {
-                        const isCurrent = item.id === playback.track.id;
-                        return (
+                      {/* TOP PINNED ITEM: LIKED SONGS */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActivePlaylistView('liked');
+                          onRefreshLiked();
+                        }}
+                        className="w-full min-h-[58px] px-3 py-2 rounded-2xl bg-[#1DB954]/16 ring-1 ring-[#1DB954]/40 hover:bg-[#1DB954]/22 flex items-center space-x-3 text-left transition-colors active:scale-[0.98]"
+                      >
+                        <div className="w-[42px] h-[42px] rounded-xl bg-[#1DB954] flex items-center justify-center shrink-0 text-black">
+                          <Heart className="w-5 h-5 fill-current" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-[14px] font-bold text-white truncate">Liked Songs</p>
+                          <p className="text-[12px] text-[#B8E6C8] truncate">
+                            {likedTotal} saved tracks
+                          </p>
+                        </div>
+                        <ChevronRight className="w-4 h-4 text-[#1DB954] shrink-0" />
+                      </button>
+
+                      {/* RECONNECT NOTICE IF OLD TOKEN LACKS PLAYLIST SCOPE */}
+                      {playlistsNeedsReconnect && isLiveMode && (
+                        <button
+                          type="button"
+                          onClick={onConnectSpotify}
+                          className="w-full min-h-[48px] px-3 py-2 rounded-2xl bg-white/[0.08] border border-[#1DB954]/40 text-center text-[12px] font-semibold text-[#1DB954] hover:bg-white/[0.12] transition-colors"
+                        >
+                          Reconnect Spotify to load Playlists
+                        </button>
+                      )}
+
+                      {/* USER PLAYLISTS */}
+                      {playlistsLoading && playlists.length === 0 ? (
+                        <div className="py-8 flex flex-col items-center justify-center space-y-2 text-[#9AA2AE]">
+                          <Loader2 className="w-5 h-5 animate-spin text-[#1DB954]" />
+                          <span className="text-[12px]">Loading Playlists...</span>
+                        </div>
+                      ) : playlists.length === 0 && !playlistsNeedsReconnect ? (
+                        <div className="py-6 px-3 text-center text-[12px] text-[#8E96A4]">
+                          No playlists found in your Spotify library.
+                        </div>
+                      ) : (
+                        playlists.map((pl) => (
                           <button
-                            key={item.id}
+                            key={pl.id}
                             type="button"
                             onClick={() => {
-                              onSelectTrack(item, likedTracks.slice(idx + 1, idx + 25));
-                              setScreen('player');
+                              setActivePlaylistView(pl);
+                              onOpenPlaylist(pl.id);
                             }}
-                            className={`w-full min-h-[58px] px-3 py-2 rounded-2xl flex items-center gap-3 text-left transition-colors active:scale-[0.98] ${
-                              isCurrent
-                                ? 'bg-[#1DB954]/16 ring-1 ring-[#1DB954]/40'
-                                : 'bg-white/[0.06] hover:bg-white/[0.11]'
-                            }`}
+                            className="w-full min-h-[58px] px-3 py-2 rounded-2xl bg-white/[0.06] hover:bg-white/[0.12] flex items-center space-x-3 text-left transition-colors active:scale-[0.98]"
                           >
-                            <div className="w-[42px] h-[42px] rounded-xl overflow-hidden shrink-0">
+                            <div className="w-[42px] h-[42px] rounded-xl overflow-hidden shrink-0 bg-white/[0.08]">
                               <AlbumArt
-                                src={item.artworkUrl}
-                                alt={item.title}
+                                src={pl.artworkUrl}
+                                alt={pl.name}
                                 className="w-full h-full"
                               />
                             </div>
                             <div className="min-w-0 flex-1">
-                              <p
-                                className={`text-[14px] font-semibold truncate ${
-                                  isCurrent ? 'text-[#1DB954]' : 'text-white'
-                                }`}
-                              >
-                                {item.title}
+                              <p className="text-[14px] font-semibold text-white truncate">
+                                {pl.name}
                               </p>
-                              <p className="text-[12px] text-[#9AA2AE] truncate">{item.artist}</p>
+                              <p className="text-[12px] text-[#9AA2AE] truncate">
+                                {pl.trackCount} {pl.trackCount === 1 ? 'track' : 'tracks'}
+                              </p>
                             </div>
-                            <span className="font-mono tabular-nums text-[11px] text-[#8A93A2] shrink-0">
-                              {formatTime(item.durationMs)}
-                            </span>
+                            <ChevronRight className="w-4 h-4 text-[#8E96A4] shrink-0" />
                           </button>
-                        );
-                      })}
-
-                      {likedHasMore && (
-                        <button
-                          type="button"
-                          disabled={likedLoadingMore}
-                          onClick={onLoadMoreLiked}
-                          className="w-full min-h-[46px] mt-1 rounded-2xl bg-white/[0.08] hover:bg-white/[0.14] text-[12px] font-semibold text-white flex items-center justify-center gap-2 transition-colors"
-                        >
-                          {likedLoadingMore ? (
-                            <>
-                              <Loader2 className="w-4 h-4 animate-spin text-[#1DB954]" />
-                              <span>Loading...</span>
-                            </>
-                          ) : (
-                            <span>Load more Liked Songs</span>
-                          )}
-                        </button>
+                        ))
                       )}
                     </>
+                  ) : activePlaylistView === 'liked' ? (
+                    /* LIKED SONGS TRACK LIST */
+                    likedLoading && likedTracks.length === 0 ? (
+                      <div className="py-12 flex flex-col items-center justify-center space-y-2 text-[#9AA2AE]">
+                        <Loader2 className="w-5 h-5 animate-spin text-[#1DB954]" />
+                        <span className="text-[12px]">Loading Liked Songs...</span>
+                      </div>
+                    ) : likedTracks.length === 0 ? (
+                      <div className="py-10 px-4 text-center text-[12px] text-[#9AA2AE]">
+                        {isLiveMode
+                          ? 'No Liked Songs found in your Spotify library.'
+                          : 'Tap the heart on a track or connect Spotify to browse your Liked Songs.'}
+                      </div>
+                    ) : (
+                      <>
+                        {likedTracks.map((item, idx) => {
+                          const isCurrent = item.id === playback.track.id;
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() => {
+                                onSelectTrack(item, likedTracks.slice(idx + 1, idx + 25));
+                                setScreen('player');
+                              }}
+                              className={`w-full min-h-[58px] px-3 py-2 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
+                                isCurrent
+                                  ? 'bg-[#1DB954]/16 ring-1 ring-[#1DB954]/40'
+                                  : 'bg-white/[0.06] hover:bg-white/[0.11]'
+                              }`}
+                            >
+                              <div className="w-[42px] h-[42px] rounded-xl overflow-hidden shrink-0">
+                                <AlbumArt
+                                  src={item.artworkUrl}
+                                  alt={item.title}
+                                  className="w-full h-full"
+                                />
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <p
+                                  className={`text-[14px] font-semibold truncate ${
+                                    isCurrent ? 'text-[#1DB954]' : 'text-white'
+                                  }`}
+                                >
+                                  {item.title}
+                                </p>
+                                <p className="text-[12px] text-[#9AA2AE] truncate">{item.artist}</p>
+                              </div>
+                              <span className="font-mono tabular-nums text-[11px] text-[#8A93A2] shrink-0">
+                                {formatTime(item.durationMs)}
+                              </span>
+                            </button>
+                          );
+                        })}
+
+                        {likedHasMore && (
+                          <button
+                            type="button"
+                            disabled={likedLoadingMore}
+                            onClick={onLoadMoreLiked}
+                            className="w-full min-h-[46px] mt-1 rounded-2xl bg-white/[0.08] hover:bg-white/[0.14] text-[12px] font-semibold text-white flex items-center justify-center space-x-2 transition-colors"
+                          >
+                            {likedLoadingMore ? (
+                              <>
+                                <Loader2 className="w-4 h-4 animate-spin text-[#1DB954]" />
+                                <span>Loading...</span>
+                              </>
+                            ) : (
+                              <span>Load more Liked Songs</span>
+                            )}
+                          </button>
+                        )}
+                      </>
+                    )
+                  ) : (
+                    /* SELECTED PLAYLIST TRACK LIST */
+                    playlistTracksLoading && playlistTracks.length === 0 ? (
+                      <div className="py-12 flex flex-col items-center justify-center space-y-2 text-[#9AA2AE]">
+                        <Loader2 className="w-5 h-5 animate-spin text-[#1DB954]" />
+                        <span className="text-[12px]">Loading tracks...</span>
+                      </div>
+                    ) : playlistTracks.length === 0 ? (
+                      <div className="py-10 px-4 text-center text-[12px] text-[#9AA2AE]">
+                        No playable tracks in this playlist.
+                      </div>
+                    ) : (
+                      <>
+                        {playlistTracks.map((item, idx) => {
+                          const isCurrent = item.id === playback.track.id;
+                          return (
+                            <button
+                              key={`${item.id}-${idx}`}
+                              type="button"
+                              onClick={() => {
+                                onSelectTrack(
+                                  item,
+                                  playlistTracks.slice(idx + 1, idx + 25),
+                                  activePlaylistView.uri
+                                );
+                                setScreen('player');
+                              }}
+                              className={`w-full min-h-[58px] px-3 py-2 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
+                                isCurrent
+                                  ? 'bg-[#1DB954]/16 ring-1 ring-[#1DB954]/40'
+                                  : 'bg-white/[0.06] hover:bg-white/[0.11]'
+                              }`}
+                            >
+                              <div className="w-[42px] h-[42px] rounded-xl overflow-hidden shrink-0">
+                                <AlbumArt
+                                  src={item.artworkUrl}
+                                  alt={item.title}
+                                  className="w-full h-full"
+                                />
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <p
+                                  className={`text-[14px] font-semibold truncate ${
+                                    isCurrent ? 'text-[#1DB954]' : 'text-white'
+                                  }`}
+                                >
+                                  {item.title}
+                                </p>
+                                <p className="text-[12px] text-[#9AA2AE] truncate">{item.artist}</p>
+                              </div>
+                              <span className="font-mono tabular-nums text-[11px] text-[#8A93A2] shrink-0">
+                                {formatTime(item.durationMs)}
+                              </span>
+                            </button>
+                          );
+                        })}
+
+                        {playlistHasMore && (
+                          <button
+                            type="button"
+                            disabled={playlistTracksLoadingMore}
+                            onClick={() => onLoadMorePlaylistTracks(activePlaylistView.id)}
+                            className="w-full min-h-[46px] mt-1 rounded-2xl bg-white/[0.08] hover:bg-white/[0.14] text-[12px] font-semibold text-white flex items-center justify-center space-x-2 transition-colors"
+                          >
+                            {playlistTracksLoadingMore ? (
+                              <>
+                                <Loader2 className="w-4 h-4 animate-spin text-[#1DB954]" />
+                                <span>Loading...</span>
+                              </>
+                            ) : (
+                              <span>Load more tracks</span>
+                            )}
+                          </button>
+                        )}
+                      </>
+                    )
                   )
                 ) : (
+                  /* QUEUE TAB */
                   queue.map((item, idx) => {
                     const isCurrent = item.id === playback.track.id;
                     return (
@@ -803,7 +1200,7 @@ export function WatchController({
                           onSelectTrack(item, queue.slice(idx + 1, idx + 25));
                           setScreen('player');
                         }}
-                        className={`w-full min-h-[58px] px-3 py-2 rounded-2xl flex items-center gap-3 text-left transition-colors active:scale-[0.98] ${
+                        className={`w-full min-h-[58px] px-3 py-2 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
                           isCurrent
                             ? 'bg-[#1DB954]/16 ring-1 ring-[#1DB954]/40'
                             : 'bg-white/[0.06] hover:bg-white/[0.11]'
@@ -839,22 +1236,12 @@ export function WatchController({
 
           {/* SCREEN 3: SEARCH & REMOTE PLAY ON PHONE */}
           {screen === 'search' && (
-            <div className="w-full h-full flex flex-col pt-[22px] pb-[24px]">
-              <div className="flex items-center justify-center relative px-[68px] pb-2">
-                <button
-                  type="button"
-                  onClick={() => setScreen('player')}
-                  aria-label="Back to player"
-                  className="absolute left-[64px] w-[44px] h-[44px] rounded-full bg-white/[0.09] hover:bg-white/[0.16] flex items-center justify-center text-white active:scale-90 transition-transform"
-                >
-                  <ChevronLeft className="w-5 h-5" />
-                </button>
-                <div className="text-center">
-                  <h2 className="text-[15px] font-semibold text-white">Search</h2>
-                  <p className="text-[11px] text-[#8E96A4] truncate max-w-[180px]">
-                    Play on {targetDeviceLabel}
-                  </p>
-                </div>
+            <div className="w-full h-full flex flex-col pt-[26px] pb-[24px]">
+              <div className="text-center px-[76px] pb-2">
+                <h2 className="text-[15px] font-bold text-white">Search</h2>
+                <p className="text-[11px] text-[#8E96A4] truncate">
+                  Play on {targetDeviceLabel}
+                </p>
               </div>
 
               {/* Search Input */}
@@ -863,7 +1250,7 @@ export function WatchController({
                   e.preventDefault();
                   onSearchTracks(searchQuery);
                 }}
-                className="px-[44px] pb-2.5"
+                className="pl-[64px] pr-[38px] pb-2.5"
               >
                 <div className="relative flex items-center h-[44px] rounded-2xl bg-white/[0.09] border border-white/12 focus-within:border-[#1DB954] transition-colors">
                   <Search className="w-4 h-4 text-[#9AA2AE] ml-3.5 shrink-0" />
@@ -894,19 +1281,30 @@ export function WatchController({
               </form>
 
               {/* Search Results List */}
-              <div className="watch-scroll flex-1 overflow-y-auto px-[44px] pb-[52px] space-y-2">
+              <div className="watch-scroll flex-1 overflow-y-auto pl-[64px] pr-[38px] pb-[56px] space-y-2">
                 {searchLoading ? (
-                  <div className="py-10 flex flex-col items-center justify-center gap-2 text-[#9AA2AE]">
+                  <div className="py-10 flex flex-col items-center justify-center space-y-2 text-[#9AA2AE]">
                     <Loader2 className="w-5 h-5 animate-spin text-[#1DB954]" />
                     <span className="text-[12px]">Searching Spotify...</span>
                   </div>
+                ) : searchError ? (
+                  <div className="py-8 px-4 text-center space-y-2">
+                    <p className="text-[12px] text-[#F59E0B] leading-relaxed">{searchError}</p>
+                    <button
+                      type="button"
+                      onClick={() => onSearchTracks(searchQuery)}
+                      className="min-h-[38px] px-4 rounded-xl bg-white/[0.1] text-[12px] font-semibold text-white"
+                    >
+                      Try Again
+                    </button>
+                  </div>
                 ) : !searchQuery.trim() ? (
-                  <div className="py-10 px-6 text-center text-[12px] text-[#8E96A4] leading-relaxed">
+                  <div className="py-10 px-4 text-center text-[12px] text-[#8E96A4] leading-relaxed">
                     Type a song or artist to play it immediately on{' '}
                     <span className="text-white font-medium">{targetDeviceLabel}</span>.
                   </div>
                 ) : searchResults.length === 0 ? (
-                  <div className="py-10 px-6 text-center text-[12px] text-[#8E96A4]">
+                  <div className="py-10 px-4 text-center text-[12px] text-[#8E96A4]">
                     No tracks found for &ldquo;{searchQuery.trim()}&rdquo;.
                   </div>
                 ) : (
@@ -920,7 +1318,7 @@ export function WatchController({
                           onSelectTrack(item);
                           setScreen('player');
                         }}
-                        className={`w-full min-h-[58px] px-3 py-2 rounded-2xl flex items-center gap-3 text-left transition-colors active:scale-[0.98] ${
+                        className={`w-full min-h-[58px] px-3 py-2 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
                           isCurrent
                             ? 'bg-[#1DB954]/16 ring-1 ring-[#1DB954]/40'
                             : 'bg-white/[0.06] hover:bg-white/[0.11]'
@@ -952,19 +1350,11 @@ export function WatchController({
             </div>
           )}
 
-          {/* SCREEN 4: VOLUME DIAL */}
+          {/* SCREEN 4: VOLUME DIAL (Touch-accurate custom bar + debounced Spotify API control) */}
           {screen === 'volume' && (
-            <div className="w-full h-full flex flex-col justify-between pt-[26px] pb-[34px] px-[56px]">
-              <div className="flex items-center justify-center relative">
-                <button
-                  type="button"
-                  onClick={() => setScreen('player')}
-                  aria-label="Back to player"
-                  className="absolute left-[12px] w-[44px] h-[44px] rounded-full bg-white/[0.09] hover:bg-white/[0.16] flex items-center justify-center text-white active:scale-90 transition-transform"
-                >
-                  <ChevronLeft className="w-5 h-5" />
-                </button>
-                <h2 className="text-[16px] font-semibold text-white">Volume</h2>
+            <div className="w-full h-full flex flex-col justify-between pt-[28px] pb-[34px] px-[68px]">
+              <div className="text-center">
+                <h2 className="text-[16px] font-bold text-white">Volume</h2>
               </div>
 
               <div className="flex flex-col items-center">
@@ -972,30 +1362,53 @@ export function WatchController({
                   {playback.volumePercent}
                   <span className="text-[22px] text-[#9AA2AE] ml-1">%</span>
                 </span>
-                <p className="mt-2 text-[12px] text-[#8E96A4] truncate max-w-[240px]">
+                <p className="mt-2.5 text-[12px] text-[#8E96A4] truncate max-w-[230px]">
                   {targetDeviceLabel}
                 </p>
 
-                {/* Touch volume bar */}
-                <div className="w-full max-w-[280px] mt-5">
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    value={playback.volumePercent}
-                    onChange={(e) => onSetVolume(Number(e.target.value))}
+                {/* Custom Touch-Accurate Volume Bar (Works cleanly inside scaled Android 8.0 WebView) */}
+                <div className="w-full max-w-[260px] mt-5" data-no-swipe="true">
+                  <div
+                    ref={volumeBarRef}
+                    role="slider"
+                    tabIndex={0}
                     aria-label="Volume slider"
-                    className="w-full accent-[#1DB954] h-2 bg-white/15 rounded-full cursor-pointer"
-                  />
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={playback.volumePercent}
+                    onMouseDown={handleVolumeMouseDown}
+                    onTouchStart={handleVolumeTouch}
+                    onTouchMove={handleVolumeTouch}
+                    onKeyDown={(e) => {
+                      if (e.key === 'ArrowRight' || e.key === 'ArrowUp') onAdjustVolume(5);
+                      if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') onAdjustVolume(-5);
+                    }}
+                    className="h-[32px] flex items-center cursor-pointer rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954]"
+                  >
+                    <div className="relative w-full h-[8px] rounded-full bg-white/15 overflow-visible">
+                      <div
+                        className="h-full rounded-full bg-[#1DB954]"
+                        style={{ width: `${playback.volumePercent}%` }}
+                      />
+                      <div
+                        className="absolute w-[18px] h-[18px] rounded-full bg-white shadow-md ring-2 ring-[#1DB954]"
+                        style={{
+                          left: `${playback.volumePercent}%`,
+                          top: '50%',
+                          transform: 'translate(-50%, -50%)',
+                        }}
+                      />
+                    </div>
+                  </div>
                 </div>
 
-                {/* Big glove/wrist friendly - / Mute / + buttons */}
-                <div className="flex items-center justify-center gap-5 mt-6">
+                {/* Big wrist-friendly - / Mute / + buttons */}
+                <div className="flex items-center justify-center space-x-5 mt-5">
                   <button
                     type="button"
                     onClick={() => onAdjustVolume(-10)}
                     aria-label="Decrease volume"
-                    className="w-[62px] h-[62px] rounded-full bg-white/[0.09] hover:bg-white/[0.16] active:scale-90 flex items-center justify-center text-white transition-transform"
+                    className="w-[60px] h-[60px] rounded-full bg-white/[0.09] hover:bg-white/[0.16] active:scale-90 flex items-center justify-center text-white transition-transform"
                   >
                     <Minus className="w-6 h-6" />
                   </button>
@@ -1004,7 +1417,7 @@ export function WatchController({
                     type="button"
                     onClick={handleToggleMute}
                     aria-label={playback.volumePercent === 0 ? 'Unmute' : 'Mute'}
-                    className={`w-[56px] h-[56px] rounded-full flex items-center justify-center active:scale-90 transition-colors ${
+                    className={`w-[54px] h-[54px] rounded-full flex items-center justify-center active:scale-90 transition-colors ${
                       playback.volumePercent === 0
                         ? 'bg-[#1DB954] text-black'
                         : 'bg-white/[0.08] text-white hover:bg-white/[0.15]'
@@ -1021,42 +1434,44 @@ export function WatchController({
                     type="button"
                     onClick={() => onAdjustVolume(10)}
                     aria-label="Increase volume"
-                    className="w-[62px] h-[62px] rounded-full bg-white/[0.09] hover:bg-white/[0.16] active:scale-90 flex items-center justify-center text-white transition-transform"
+                    className="w-[60px] h-[60px] rounded-full bg-white/[0.09] hover:bg-white/[0.16] active:scale-90 flex items-center justify-center text-white transition-transform"
                   >
                     <Plus className="w-6 h-6" />
                   </button>
                 </div>
               </div>
 
-              <p className="text-center text-[11px] text-[#7D8592]">
-                Scroll wheel simulates rotary bezel
+              <p
+                className={`text-center text-[11px] leading-snug ${
+                  volumeError || activeDeviceObj?.supportsVolume === false
+                    ? 'text-[#F59E0B]'
+                    : 'text-[#7D8592]'
+                }`}
+              >
+                {volumeError
+                  ? volumeError
+                  : activeDeviceObj?.supportsVolume === false
+                    ? 'This phone blocks remote Spotify volume'
+                    : 'Tap or drag bar to adjust volume'}
               </p>
             </div>
           )}
 
           {/* SCREEN 5: DEVICES, MODES & SPOTIFY ACCOUNT */}
           {screen === 'devices' && (
-            <div className="w-full h-full flex flex-col pt-[24px] pb-[28px]">
-              <div className="flex items-center justify-center relative px-[76px] pb-3">
-                <button
-                  type="button"
-                  onClick={() => setScreen('player')}
-                  aria-label="Back to player"
-                  className="absolute left-[68px] w-[44px] h-[44px] rounded-full bg-white/[0.09] hover:bg-white/[0.16] flex items-center justify-center text-white active:scale-90 transition-transform"
-                >
-                  <ChevronLeft className="w-5 h-5" />
-                </button>
-                <h2 className="text-[16px] font-semibold text-white">Output & Modes</h2>
+            <div className="w-full h-full flex flex-col pt-[26px] pb-[28px]">
+              <div className="text-center px-[76px] pb-3">
+                <h2 className="text-[16px] font-bold text-white">Output & Modes</h2>
               </div>
 
-              <div className="watch-scroll flex-1 overflow-y-auto px-[52px] pb-[44px] space-y-3">
+              <div className="watch-scroll flex-1 overflow-y-auto pl-[64px] pr-[38px] pb-[48px] space-y-3">
                 {/* Shuffle & Repeat Row */}
                 <div className="grid grid-cols-2 gap-2.5">
                   <button
                     type="button"
                     onClick={onToggleShuffle}
                     aria-pressed={playback.shuffle}
-                    className={`min-h-[48px] px-3 rounded-2xl flex items-center justify-center gap-2 text-[13px] font-semibold transition-colors active:scale-95 ${
+                    className={`min-h-[48px] px-3 rounded-2xl flex items-center justify-center space-x-2 text-[13px] font-semibold transition-colors active:scale-95 ${
                       playback.shuffle
                         ? 'bg-[#1DB954] text-black'
                         : 'bg-white/[0.08] text-white hover:bg-white/[0.14]'
@@ -1069,7 +1484,7 @@ export function WatchController({
                   <button
                     type="button"
                     onClick={onCycleRepeat}
-                    className={`min-h-[48px] px-3 rounded-2xl flex items-center justify-center gap-2 text-[13px] font-semibold transition-colors active:scale-95 ${
+                    className={`min-h-[48px] px-3 rounded-2xl flex items-center justify-center space-x-2 text-[13px] font-semibold transition-colors active:scale-95 ${
                       playback.repeat !== 'off'
                         ? 'bg-[#1DB954] text-black'
                         : 'bg-white/[0.08] text-white hover:bg-white/[0.14]'
@@ -1107,7 +1522,7 @@ export function WatchController({
                             onTransferDevice(device.id);
                             setScreen('player');
                           }}
-                          className={`w-full min-h-[54px] px-3.5 rounded-2xl flex items-center gap-3 text-left transition-colors active:scale-[0.98] ${
+                          className={`w-full min-h-[54px] px-3.5 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
                             device.isActive
                               ? 'bg-[#1DB954]/16 ring-1 ring-[#1DB954]/40 text-[#1DB954]'
                               : 'bg-white/[0.06] hover:bg-white/[0.12] text-white'

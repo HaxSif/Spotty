@@ -15,12 +15,22 @@ export interface TrackItem {
   accentTint?: string;
 }
 
+export interface PlaylistSummary {
+  id: string;
+  uri: string;
+  name: string;
+  trackCount: number;
+  artworkUrl: string;
+  ownerName?: string;
+}
+
 export interface PlaybackDevice {
   id: string;
   name: string;
   type: string;
   isActive: boolean;
   volumePercent: number;
+  supportsVolume?: boolean;
 }
 
 export interface PlaybackState {

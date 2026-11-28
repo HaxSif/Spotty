@@ -38,9 +38,15 @@ export default function App() {
   const isNativeCompactViewport = width <= 540 || height <= 540;
   const isStandalone = controller.isNativeApp || isNativeCompactViewport || manualStandalone;
 
-  // Scale down smoothly only when viewport is physically narrower than 466px
-  const minViewportSide = Math.min(width, height);
-  const watchScale = minViewportSide < 466 ? minViewportSide / 466 : 1;
+  // On native Android smartwatch/device, scale 466x466 edge-to-edge to match exact display diameter
+  // regardless of Android 8.0 DPI (e.g. 233px @ 2x, 311px @ 1.5x, 400px, or 466px @ 1x)
+  const minViewportSide = Math.max(120, Math.min(width, height));
+  const watchScale = controller.isNativeApp
+    ? minViewportSide / 466
+    : minViewportSide < 466
+      ? minViewportSide / 466
+      : 1;
+  const scaledWatchPx = Math.round(466 * watchScale);
 
   // Global keyboard shortcuts for fast desktop & hardware-key testing
   useEffect(() => {
@@ -87,17 +93,43 @@ export default function App() {
   const standaloneUrl =
     typeof window !== 'undefined' ? `${window.location.origin}/?standalone=1` : '/?standalone=1';
 
-  // NATIVE 466×466 OR STANDALONE DIRECT MODE (Zero outer chrome, pure OLED #000000)
+  // NATIVE 466×466 OR STANDALONE DIRECT MODE (Zero outer chrome, zero page scroll, pure OLED #000000)
   if (isStandalone) {
     return (
-      <main className="min-h-screen w-screen bg-black flex items-center justify-center overflow-hidden relative">
+      <main
+        className="fixed inset-0 w-screen h-screen bg-black flex items-center justify-center overflow-hidden"
+        style={{
+          position: 'fixed',
+          top: 0,
+          right: 0,
+          bottom: 0,
+          left: 0,
+          width: '100vw',
+          height: '100vh',
+          backgroundColor: '#000000',
+          overflow: 'hidden',
+        }}
+      >
         <div
           style={{
-            transform: watchScale < 1 ? `scale(${watchScale})` : undefined,
-            transformOrigin: 'center center',
+            width: `${scaledWatchPx}px`,
+            height: `${scaledWatchPx}px`,
+            position: 'relative',
+            overflow: 'hidden',
+            flexShrink: 0,
           }}
         >
-          <WatchController
+          <div
+            style={{
+              width: '466px',
+              height: '466px',
+              transform: watchScale !== 1 ? `scale(${watchScale})` : undefined,
+              transformOrigin: 'top left',
+              WebkitTransform: watchScale !== 1 ? `scale(${watchScale})` : undefined,
+              WebkitTransformOrigin: 'top left',
+            }}
+          >
+            <WatchController
             playback={controller.playback}
             devices={controller.devices}
             queue={controller.queue}
@@ -106,8 +138,18 @@ export default function App() {
             likedLoading={controller.likedLoading}
             likedLoadingMore={controller.likedLoadingMore}
             likedHasMore={controller.likedHasMore}
+            playlists={controller.playlists}
+            playlistsLoading={controller.playlistsLoading}
+            playlistsNeedsReconnect={controller.playlistsNeedsReconnect}
+            playlistTracks={controller.playlistTracks}
+            playlistTotal={controller.playlistTotal}
+            playlistTracksLoading={controller.playlistTracksLoading}
+            playlistTracksLoadingMore={controller.playlistTracksLoadingMore}
+            playlistHasMore={controller.playlistHasMore}
             searchResults={controller.searchResults}
             searchLoading={controller.searchLoading}
+            searchError={controller.searchError}
+            volumeError={controller.volumeError}
             isNativeApp={controller.isNativeApp}
             isLiveMode={controller.isLiveMode}
             isConnecting={controller.isConnecting}
@@ -134,9 +176,13 @@ export default function App() {
             onRefreshQueue={controller.refreshQueue}
             onRefreshLiked={controller.refreshLikedTracks}
             onLoadMoreLiked={controller.loadMoreLikedTracks}
+            onRefreshPlaylists={controller.refreshPlaylists}
+            onOpenPlaylist={controller.openPlaylist}
+            onLoadMorePlaylistTracks={controller.loadMorePlaylistTracks}
             onSearchTracks={controller.searchTracks}
             onClearSearch={controller.clearSearch}
-          />
+            />
+          </div>
         </div>
 
         {!isNativeCompactViewport && !controller.isNativeApp && (
@@ -258,8 +304,18 @@ export default function App() {
                   likedLoading={controller.likedLoading}
                   likedLoadingMore={controller.likedLoadingMore}
                   likedHasMore={controller.likedHasMore}
+                  playlists={controller.playlists}
+                  playlistsLoading={controller.playlistsLoading}
+                  playlistsNeedsReconnect={controller.playlistsNeedsReconnect}
+                  playlistTracks={controller.playlistTracks}
+                  playlistTotal={controller.playlistTotal}
+                  playlistTracksLoading={controller.playlistTracksLoading}
+                  playlistTracksLoadingMore={controller.playlistTracksLoadingMore}
+                  playlistHasMore={controller.playlistHasMore}
                   searchResults={controller.searchResults}
                   searchLoading={controller.searchLoading}
+                  searchError={controller.searchError}
+                  volumeError={controller.volumeError}
                   isNativeApp={controller.isNativeApp}
                   isLiveMode={controller.isLiveMode}
                   isConnecting={controller.isConnecting}
@@ -286,6 +342,9 @@ export default function App() {
                   onRefreshQueue={controller.refreshQueue}
                   onRefreshLiked={controller.refreshLikedTracks}
                   onLoadMoreLiked={controller.loadMoreLikedTracks}
+                  onRefreshPlaylists={controller.refreshPlaylists}
+                  onOpenPlaylist={controller.openPlaylist}
+                  onLoadMorePlaylistTracks={controller.loadMorePlaylistTracks}
                   onSearchTracks={controller.searchTracks}
                   onClearSearch={controller.clearSearch}
                 />
