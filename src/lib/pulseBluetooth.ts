@@ -22,6 +22,7 @@ export interface PulseBluetoothPlugin {
     headers?: Record<string, string>;
     body?: string | null;
   }): Promise<{ status: number; body: string }>;
+  proxyImage(options: { url: string }): Promise<{ dataUrl: string }>;
   addListener(
     eventName: 'btStatus',
     listenerFunc: (status: BluetoothStatus) => void
@@ -149,6 +150,54 @@ export async function btProxySpotifyFetch(
     status,
     headers: { 'Content-Type': 'application/json' },
   });
+}
+
+const BT_IMAGE_CACHE = new Map<string, string>();
+const BT_IMAGE_INFLIGHT = new Map<string, Promise<string | null>>();
+const MAX_BT_IMAGE_CACHE = 48;
+
+export function isAllowedSpotifyImageUrl(url: string): boolean {
+  return (
+    url.startsWith('https://i.scdn.co/') ||
+    url.startsWith('https://mosaic.scdn.co/') ||
+    url.startsWith('https://lineup-images.scdn.co/') ||
+    url.startsWith('https://seeded-session-images.scdn.co/') ||
+    url.startsWith('https://image-cdn-ak.spotifycdn.com/') ||
+    url.startsWith('https://image-cdn-fa.spotifycdn.com/') ||
+    url.startsWith('https://thisis-images.spotifycdn.com/')
+  );
+}
+
+export async function btProxyImageDataUrl(url: string): Promise<string | null> {
+  if (!url || !isAllowedSpotifyImageUrl(url)) return null;
+  const cached = BT_IMAGE_CACHE.get(url);
+  if (cached) return cached;
+  if (!canProxySpotifyOverBluetooth()) return null;
+
+  const inflight = BT_IMAGE_INFLIGHT.get(url);
+  if (inflight) return inflight;
+
+  const task = PulseBluetoothNative.proxyImage({ url })
+    .then((res) => {
+      const dataUrl = typeof res?.dataUrl === 'string' && res.dataUrl.startsWith('data:image/')
+        ? res.dataUrl
+        : null;
+      if (dataUrl) {
+        if (BT_IMAGE_CACHE.size >= MAX_BT_IMAGE_CACHE) {
+          const oldestKey = BT_IMAGE_CACHE.keys().next().value;
+          if (oldestKey) BT_IMAGE_CACHE.delete(oldestKey);
+        }
+        BT_IMAGE_CACHE.set(url, dataUrl);
+      }
+      return dataUrl;
+    })
+    .catch(() => null)
+    .finally(() => {
+      BT_IMAGE_INFLIGHT.delete(url);
+    });
+
+  BT_IMAGE_INFLIGHT.set(url, task);
+  return task;
 }
 
 export function btAddStatusListener(

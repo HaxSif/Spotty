@@ -15,6 +15,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaController;
@@ -128,7 +129,7 @@ public class BluetoothBridgeService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        Notification notification = buildNotification("Listening for Pulse 466 Watch...");
+        Notification notification = buildNotification("Listening for Spotty Watch...");
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
         } else {
@@ -178,10 +179,10 @@ public class BluetoothBridgeService extends Service {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(
                     CHANNEL_ID,
-                    "Pulse 466 Bluetooth Bridge",
+                    "Spotty Companion Bridge",
                     NotificationManager.IMPORTANCE_LOW
             );
-            channel.setDescription("Keeps Bluetooth media & volume bridge active for your Pulse 466 watch");
+            channel.setDescription("Keeps Bluetooth media & volume bridge active for your Spotty Watch");
             NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm != null) {
                 nm.createNotificationChannel(channel);
@@ -202,7 +203,7 @@ public class BluetoothBridgeService extends Service {
                 : new Notification.Builder(this);
 
         return builder
-                .setContentTitle("Pulse 466 Companion")
+                .setContentTitle("Spotty Companion")
                 .setContentText(subtitle)
                 .setSmallIcon(R.drawable.ic_pulse_companion)
                 .setOngoing(true)
@@ -253,7 +254,7 @@ public class BluetoothBridgeService extends Service {
                         serverSocket = adapter.listenUsingInsecureRfcommWithServiceRecord(SERVICE_NAME, SERVICE_UUID);
                     }
 
-                    updateNotification("Waiting for Pulse 466 Watch...");
+                    updateNotification("Waiting for Spotty Watch...");
                     BluetoothSocket accepted = serverSocket.accept();
                     closeServerQuietly();
 
@@ -262,7 +263,7 @@ public class BluetoothBridgeService extends Service {
                     }
                 } catch (SecurityException secEx) {
                     Log.e(TAG, "Missing BLUETOOTH_CONNECT permission", secEx);
-                    updateNotification("Grant Bluetooth permission in Pulse 466 Companion");
+                    updateNotification("Grant Bluetooth permission in Spotty Companion");
                     sleepQuietly(4000);
                 } catch (IOException ioEx) {
                     Log.d(TAG, "Accept loop restarting: " + ioEx.getMessage());
@@ -278,7 +279,7 @@ public class BluetoothBridgeService extends Service {
         clientSocket = socket;
         lastSentArtworkKey = "";
 
-        String watchName = "Pulse 466 Watch";
+        String watchName = "Spotty Watch";
         try {
             if (socket.getRemoteDevice() != null && socket.getRemoteDevice().getName() != null) {
                 watchName = socket.getRemoteDevice().getName();
@@ -307,7 +308,7 @@ public class BluetoothBridgeService extends Service {
             closeClientQuietly();
             connectedWatchName = null;
             lastSentArtworkKey = "";
-            updateNotification("Listening for Pulse 466 Watch...");
+            updateNotification("Listening for Spotty Watch...");
             notifyUi();
         }
     }
@@ -349,6 +350,9 @@ public class BluetoothBridgeService extends Service {
                     break;
                 case "http_proxy":
                     proxyExecutor.execute(() -> handleHttpProxy(msg));
+                    break;
+                case "image_proxy":
+                    proxyExecutor.execute(() -> handleImageProxy(msg));
                     break;
                 default:
                     break;
@@ -442,6 +446,57 @@ public class BluetoothBridgeService extends Service {
             resp.put("id", id);
             resp.put("status", status);
             resp.put("body", body != null ? body : "");
+            writeJsonLine(resp);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean isAllowedSpotifyImageUrl(String urlStr) {
+        if (urlStr == null) return false;
+        return urlStr.startsWith("https://i.scdn.co/")
+                || urlStr.startsWith("https://mosaic.scdn.co/")
+                || urlStr.startsWith("https://lineup-images.scdn.co/")
+                || urlStr.startsWith("https://seeded-session-images.scdn.co/")
+                || urlStr.startsWith("https://image-cdn-ak.spotifycdn.com/")
+                || urlStr.startsWith("https://image-cdn-fa.spotifycdn.com/")
+                || urlStr.startsWith("https://thisis-images.spotifycdn.com/");
+    }
+
+    private String fetchAndEncodeSpotifyImage(String urlStr) {
+        if (!isAllowedSpotifyImageUrl(urlStr)) return "";
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(urlStr);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(8000);
+            int status = conn.getResponseCode();
+            if (status < 200 || status >= 300) return "";
+            try (InputStream is = conn.getInputStream()) {
+                Bitmap bmp = BitmapFactory.decodeStream(is);
+                if (bmp == null) return "";
+                String b64 = encodeArtworkThumbnail(bmp);
+                bmp.recycle();
+                return b64 != null ? ("data:image/jpeg;base64," + b64) : "";
+            }
+        } catch (Exception ex) {
+            return "";
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void handleImageProxy(JSONObject req) {
+        String id = req.optString("id", "");
+        String urlStr = req.optString("url", "");
+        String dataUrl = fetchAndEncodeSpotifyImage(urlStr);
+        try {
+            JSONObject resp = new JSONObject();
+            resp.put("type", "image_response");
+            resp.put("id", id);
+            resp.put("dataUrl", dataUrl);
             writeJsonLine(resp);
         } catch (Exception ignored) {
         }
@@ -622,6 +677,9 @@ public class BluetoothBridgeService extends Service {
                     if (art == null) {
                         art = meta.getBitmap(MediaMetadata.METADATA_KEY_ART);
                     }
+                    if (art == null) {
+                        art = meta.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+                    }
                     if (art != null) {
                         String encoded = encodeArtworkThumbnail(art);
                         if (encoded != null) {
@@ -629,7 +687,40 @@ public class BluetoothBridgeService extends Service {
                             lastSentArtworkKey = trackKey;
                         }
                     } else {
-                        lastSentArtworkKey = trackKey;
+                        String artUri = meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI);
+                        if (artUri == null || artUri.isEmpty()) {
+                            artUri = meta.getString(MediaMetadata.METADATA_KEY_ART_URI);
+                        }
+                        if (artUri != null && isAllowedSpotifyImageUrl(artUri)) {
+                            final String uriToFetch = artUri;
+                            final String keySnapshot = trackKey;
+                            lastSentArtworkKey = keySnapshot;
+                            proxyExecutor.execute(() -> {
+                                String dataUrl = fetchAndEncodeSpotifyImage(uriToFetch);
+                                if (!dataUrl.isEmpty() && dataUrl.startsWith("data:image/jpeg;base64,")) {
+                                    try {
+                                        JSONObject artState = new JSONObject();
+                                        artState.put("type", "state");
+                                        artState.put("connected", true);
+                                        artState.put("deviceName", getFriendlyPhoneName());
+                                        artState.put("volumePercent", readMediaVolumePercent());
+                                        artState.put("hasInternet", isPhoneOnline());
+                                        artState.put("hasMediaSession", true);
+                                        artState.put("isPlaying", isPlayingNow);
+                                        artState.put("title", title != null ? title : "");
+                                        artState.put("artist", artist != null ? artist : "");
+                                        artState.put("album", album != null ? album : "");
+                                        artState.put("durationMs", Math.max(0, durationMs));
+                                        artState.put("progressMs", Math.max(0, progressMs));
+                                        artState.put("artworkBase64", dataUrl.substring("data:image/jpeg;base64,".length()));
+                                        writeJsonLine(artState);
+                                    } catch (Exception ignored) {
+                                    }
+                                }
+                            });
+                        } else {
+                            lastSentArtworkKey = trackKey;
+                        }
                     }
                 }
             } else {
@@ -651,9 +742,9 @@ public class BluetoothBridgeService extends Service {
 
     private String encodeArtworkThumbnail(Bitmap bitmap) {
         try {
-            Bitmap scaled = Bitmap.createScaledBitmap(bitmap, 140, 140, true);
+            Bitmap scaled = Bitmap.createScaledBitmap(bitmap, 180, 180, true);
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            scaled.compress(Bitmap.CompressFormat.JPEG, 65, baos);
+            scaled.compress(Bitmap.CompressFormat.JPEG, 72, baos);
             if (scaled != bitmap) {
                 scaled.recycle();
             }

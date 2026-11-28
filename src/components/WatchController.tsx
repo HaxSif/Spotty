@@ -713,7 +713,7 @@ export function WatchController({
         >
           <div className="w-full max-w-[310px] rounded-3xl bg-[#15181E] border border-white/15 p-6 text-center shadow-[0_18px_44px_rgba(0,0,0,0.9)]">
             <h2 id="exit-dialog-title" className="text-[20px] font-bold text-white">
-              Exit Pulse 466?
+              Exit Spotty Watch?
             </h2>
             <p className="mt-2.5 text-[14px] text-[#A4ACB8] leading-relaxed">
               Spotify playback on your phone will continue running.
@@ -871,8 +871,8 @@ export function WatchController({
                 </div>
               </div>
 
-              {/* Primary Ergonomic Thumb Transport Controls (64px / 80px / 64px for 376.58 PPI) */}
-              <div className="flex items-center justify-center space-x-6 px-[30px]">
+              {/* Primary Ergonomic Thumb Transport Controls (62px / 80px / 62px with generous 32px separation) */}
+              <div className="flex items-center justify-center px-[26px]">
                 <button
                   type="button"
                   onClick={onPrevious}
@@ -886,6 +886,7 @@ export function WatchController({
                   type="button"
                   onClick={onTogglePlay}
                   aria-label={playback.isPlaying ? 'Pause' : 'Play'}
+                  style={{ marginLeft: '32px', marginRight: '32px' }}
                   className="w-[80px] h-[80px] rounded-full bg-[#1DB954] hover:bg-[#1ED760] active:scale-92 text-black flex items-center justify-center shadow-[0_8px_24px_rgba(29,185,84,0.34)] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                 >
                   {playback.isPlaying ? (
@@ -905,8 +906,8 @@ export function WatchController({
                 </button>
               </div>
 
-              {/* Lower Secondary Arc Controls (5x 50px targets — 3.37mm @ 376.58 PPI within safe circular chord) */}
-              <div className="flex items-center justify-center space-x-2 px-[48px]">
+              {/* Lower Secondary Arc Controls (5x 50px targets with crisp 10px spacing inside circular chord) */}
+              <div className="flex items-center justify-center space-x-2.5 px-[42px]">
                 <button
                   type="button"
                   onClick={onToggleLike}

@@ -215,7 +215,7 @@ export default function App() {
         <div className="max-w-[1180px] mx-auto px-6 h-16 flex items-center justify-between gap-8">
           {/* Zone 1: Brand wordmark */}
           <span className="text-[17px] font-bold tracking-tight text-white whitespace-nowrap shrink-0">
-            Pulse 466
+            Spotty Watch
           </span>
 
           {/* Zone 2: Concise single-line navigation controls */}

@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Pulse466Companion"
+rootProject.name = "SpottyCompanion"
 include(":app")

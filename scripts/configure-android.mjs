@@ -136,3 +136,51 @@ public class MainActivity extends BridgeActivity {
   console.log('Injected PulseBluetoothPlugin.java and registered plugin in MainActivity.java');
 }
 
+// 5. Ensure Watch launcher name is set to "Spotty Watch" in res/values/strings.xml
+const stringsPath = path.join(androidDir, 'app/src/main/res/values/strings.xml');
+if (fs.existsSync(stringsPath)) {
+  let stringsXml = fs.readFileSync(stringsPath, 'utf8');
+  stringsXml = stringsXml
+    .replace(/<string name="app_name">[^<]*<\/string>/, '<string name="app_name">Spotty Watch</string>')
+    .replace(/<string name="title_activity_main">[^<]*<\/string>/, '<string name="title_activity_main">Spotty Watch</string>');
+  fs.writeFileSync(stringsPath, stringsXml, 'utf8');
+  console.log('Configured app_name = "Spotty Watch" in res/values/strings.xml');
+}
+
+// 6. Install custom Spotty Watch launcher icons (legacy + round + Android 8.0 adaptive icon)
+const customResSrc = path.resolve(process.cwd(), 'scripts/android-native/res');
+const androidResDst = path.join(androidDir, 'app/src/main/res');
+if (fs.existsSync(customResSrc) && fs.existsSync(androidResDst)) {
+  const densities = ['mipmap-mdpi', 'mipmap-hdpi', 'mipmap-xhdpi', 'mipmap-xxhdpi', 'mipmap-xxxhdpi'];
+  for (const density of densities) {
+    const srcDir = path.join(customResSrc, density);
+    const dstDir = path.join(androidResDst, density);
+    if (!fs.existsSync(srcDir)) continue;
+    fs.mkdirSync(dstDir, { recursive: true });
+    for (const existing of fs.readdirSync(dstDir)) {
+      if (existing.startsWith('ic_launcher')) {
+        fs.unlinkSync(path.join(dstDir, existing));
+      }
+    }
+    for (const file of fs.readdirSync(srcDir)) {
+      if (file.endsWith('.png')) {
+        fs.copyFileSync(path.join(srcDir, file), path.join(dstDir, file));
+      }
+    }
+  }
+
+  const valuesDir = path.join(androidResDst, 'values');
+  fs.mkdirSync(valuesDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(valuesDir, 'spotty_launcher_background.xml'),
+    `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="spotty_launcher_background">#0B0C0E</color>\n</resources>\n`,
+    'utf8'
+  );
+
+  const anydpiDir = path.join(androidResDst, 'mipmap-anydpi-v26');
+  fs.mkdirSync(anydpiDir, { recursive: true });
+  const adaptiveXml = `<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n    <background android:drawable="@color/spotty_launcher_background" />\n    <foreground android:drawable="@mipmap/ic_launcher_foreground" />\n</adaptive-icon>\n`;
+  fs.writeFileSync(path.join(anydpiDir, 'ic_launcher.xml'), adaptiveXml, 'utf8');
+  fs.writeFileSync(path.join(anydpiDir, 'ic_launcher_round.xml'), adaptiveXml, 'utf8');
+  console.log('Installed custom Spotty Watch launcher icons & Android 8.0 adaptive icon XML');
+}

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Pulse 466 Companion</string>
-    <string name="media_listener_label">Pulse 466 Media &amp; Volume Bridge</string>
+    <string name="app_name">Spotty Companion</string>
+    <string name="media_listener_label">Spotty Companion Media &amp; Volume Bridge</string>
 </resources>

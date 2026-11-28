@@ -93,7 +93,7 @@ public class MainActivity extends Activity {
         scroll.addView(root);
 
         TextView header = new TextView(this);
-        header.setText("Pulse 466 Companion");
+        header.setText("Spotty Companion");
         header.setTextColor(Color.WHITE);
         header.setTextSize(24);
         header.setTypeface(Typeface.DEFAULT_BOLD);
@@ -179,7 +179,7 @@ public class MainActivity extends Activity {
         root.addView(batteryBtn);
 
         TextView hint = new TextView(this);
-        hint.setText("How to connect:\n1. Pair your smartwatch with this phone in Android Bluetooth settings.\n2. Complete the 3 steps above and leave the bridge running.\n3. On Pulse 466 Watch, open Output & Modes → Phone Bluetooth → tap your Galaxy S25.");
+        hint.setText("How to connect:\n1. Pair your smartwatch with this phone in Android Bluetooth settings.\n2. Complete the 3 steps above and leave the bridge running.\n3. On Spotty Watch, open Output & Modes → Phone Bluetooth → tap your Galaxy S25.");
         hint.setTextColor(Color.parseColor("#8E96A4"));
         hint.setTextSize(13);
         hint.setPadding(0, dp(22), 0, dp(12));
@@ -292,9 +292,9 @@ public class MainActivity extends Activity {
             toggleBridgeBtn.setBackground(roundedBox(Color.parseColor("#232833"), Color.parseColor("#38404F"), 14));
             toggleBridgeBtn.setTextColor(Color.WHITE);
         } else {
-            statusTitle.setText("Listening for Pulse 466...");
+            statusTitle.setText("Listening for Spotty Watch...");
             statusTitle.setTextColor(Color.parseColor("#1DB954"));
-            statusSub.setText("Open Pulse 466 on your watch → Output & Modes → Phone Bluetooth.");
+            statusSub.setText("Open Spotty Watch on your watch → Output & Modes → Phone Bluetooth.");
             toggleBridgeBtn.setText("Stop Bridge");
             toggleBridgeBtn.setBackground(roundedBox(Color.parseColor("#232833"), Color.parseColor("#38404F"), 14));
             toggleBridgeBtn.setTextColor(Color.WHITE);

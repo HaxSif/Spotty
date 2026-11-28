@@ -260,6 +260,50 @@ public class PulseBluetoothPlugin extends Plugin {
         });
     }
 
+    private boolean isAllowedSpotifyImageUrl(String url) {
+        if (url == null) return false;
+        return url.startsWith("https://i.scdn.co/")
+                || url.startsWith("https://mosaic.scdn.co/")
+                || url.startsWith("https://lineup-images.scdn.co/")
+                || url.startsWith("https://seeded-session-images.scdn.co/")
+                || url.startsWith("https://image-cdn-ak.spotifycdn.com/")
+                || url.startsWith("https://image-cdn-fa.spotifycdn.com/")
+                || url.startsWith("https://thisis-images.spotifycdn.com/");
+    }
+
+    @PluginMethod
+    public void proxyImage(PluginCall call) {
+        String url = call.getString("url");
+        if (!isAllowedSpotifyImageUrl(url)) {
+            call.reject("Image URL blocked by Spotty Bluetooth bridge");
+            return;
+        }
+        if (!isConnected || activeOutput == null) {
+            call.reject("Phone Bluetooth not connected");
+            return;
+        }
+
+        final String reqId = "img-" + proxyCounter.getAndIncrement() + "-" + System.currentTimeMillis();
+        final CompletableFuture<JSObject> future = new CompletableFuture<>();
+        pendingProxyCalls.put(reqId, future);
+
+        ioExecutor.execute(() -> {
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("type", "image_proxy");
+                payload.put("id", reqId);
+                payload.put("url", url);
+                writeJsonLine(payload);
+
+                JSObject response = future.get(12, TimeUnit.SECONDS);
+                call.resolve(response);
+            } catch (Exception ex) {
+                pendingProxyCalls.remove(reqId);
+                call.reject("Bluetooth image fetch failed: " + ex.getMessage());
+            }
+        });
+    }
+
     private void connectInternal(final String address, final PluginCall call, final boolean silentAuto) {
         final int myGen = ++connectGeneration;
         ioExecutor.execute(() -> {
@@ -432,6 +476,14 @@ public class PulseBluetoothPlugin extends Plugin {
                     JSObject resp = new JSObject();
                     resp.put("status", msg.optInt("status", 502));
                     resp.put("body", msg.optString("body", ""));
+                    future.complete(resp);
+                }
+            } else if ("image_response".equals(type)) {
+                String id = msg.optString("id", "");
+                CompletableFuture<JSObject> future = pendingProxyCalls.remove(id);
+                if (future != null) {
+                    JSObject resp = new JSObject();
+                    resp.put("dataUrl", msg.optString("dataUrl", ""));
                     future.complete(resp);
                 }
             }

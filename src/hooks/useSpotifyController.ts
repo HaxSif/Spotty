@@ -1094,28 +1094,45 @@ export function useSpotifyController() {
       }
     : null;
 
+  const btCachedArtForLive =
+    isBtConnected &&
+    liveState &&
+    btArtworkCacheRef.current.url &&
+    btState?.title &&
+    btState.title.toLowerCase() === liveState.track.title.toLowerCase()
+      ? btArtworkCacheRef.current.url
+      : '';
+
+  const watchIsOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+
   const mergedLivePlayback: PlaybackState | null =
     isLiveMode && liveState
-      ? useBluetoothForVolume && btState
-        ? {
-            ...liveState,
-            volumePercent: btState.volumePercent,
-            device: liveState.device
-              ? {
-                  ...liveState.device,
-                  volumePercent: btState.volumePercent,
-                  supportsVolume: true,
-                }
-              : {
-                  id: 'bluetooth-phone',
-                  name: btState.deviceName || btStatus.deviceName || 'Phone (Bluetooth)',
-                  type: 'Smartphone',
-                  isActive: true,
-                  volumePercent: btState.volumePercent,
-                  supportsVolume: true,
-                },
-          }
-        : liveState
+      ? {
+          ...liveState,
+          volumePercent:
+            useBluetoothForVolume && btState ? btState.volumePercent : liveState.volumePercent,
+          track:
+            btCachedArtForLive && (watchIsOfflineNow || !liveState.track.artworkUrl)
+              ? { ...liveState.track, artworkUrl: btCachedArtForLive }
+              : liveState.track,
+          device:
+            useBluetoothForVolume && btState
+              ? liveState.device
+                ? {
+                    ...liveState.device,
+                    volumePercent: btState.volumePercent,
+                    supportsVolume: true,
+                  }
+                : {
+                    id: 'bluetooth-phone',
+                    name: btState.deviceName || btStatus.deviceName || 'Phone (Bluetooth)',
+                    type: 'Smartphone',
+                    isActive: true,
+                    volumePercent: btState.volumePercent,
+                    supportsVolume: true,
+                  }
+              : liveState.device,
+        }
       : null;
 
   const playback: PlaybackState =
