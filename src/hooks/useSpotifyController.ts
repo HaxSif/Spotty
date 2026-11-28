@@ -204,15 +204,21 @@ export function useSpotifyController() {
     return () => stopPendingAuthWatchers();
   }, [refreshAuthStatus, stopPendingAuthWatchers]);
 
-  // Native Android APK: listen for pulse466://callback deep link return from Spotify
+  // Native Android APK: listen for pulse466://callback deep link return (warm & cold-start)
+  const handledCallbackUrlRef = useRef<string | null>(null);
   useEffect(() => {
     if (!isNativeApp) return;
 
     let active = true;
-    const listenerPromise = CapacitorApp.addListener('appUrlOpen', async (event) => {
-      if (!active || !event.url.startsWith(NATIVE_REDIRECT_URI)) return;
+
+    const processCallbackUrl = async (url: string) => {
+      if (!active || !url.startsWith(NATIVE_REDIRECT_URI)) return;
+      if (handledCallbackUrlRef.current === url) return;
+      handledCallbackUrlRef.current = url;
+      setIsConnecting(true);
+      showFeedback('Linking Spotify...');
       try {
-        const tokens = await handleNativePkceCallbackUrl(event.url);
+        const tokens = await handleNativePkceCallbackUrl(url);
         if (tokens && active) {
           nativeTokensRef.current = tokens;
           setNativeTokens(tokens);
@@ -231,11 +237,40 @@ export function useSpotifyController() {
           showFeedback(err instanceof Error ? err.message : 'Spotify sign-in failed');
         }
       }
+    };
+
+    const urlListenerPromise = CapacitorApp.addListener('appUrlOpen', (event) => {
+      void processCallbackUrl(event.url);
+    });
+
+    // Recover callback if Android 8.0 killed and relaunched the WebView while Chrome was open
+    void CapacitorApp.getLaunchUrl()
+      .then((launch) => {
+        if (launch?.url) {
+          void processCallbackUrl(launch.url);
+        }
+      })
+      .catch(() => {
+        // Ignore if getLaunchUrl is unavailable
+      });
+
+    // Reset stuck "Opening Spotify..." if user backed out of browser without approving
+    let resumeResetTimer: number | null = null;
+    const stateListenerPromise = CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+      if (!isActive || !active) return;
+      if (resumeResetTimer) window.clearTimeout(resumeResetTimer);
+      resumeResetTimer = window.setTimeout(() => {
+        if (active && !nativeTokensRef.current) {
+          setIsConnecting(false);
+        }
+      }, 2200);
     });
 
     return () => {
       active = false;
-      void listenerPromise.then((handle) => handle.remove());
+      if (resumeResetTimer) window.clearTimeout(resumeResetTimer);
+      void urlListenerPromise.then((handle) => handle.remove());
+      void stateListenerPromise.then((handle) => handle.remove());
     };
   }, [isNativeApp, showFeedback]);
 
