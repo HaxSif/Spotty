@@ -1,4 +1,4 @@
-import type { PlaybackDevice, TrackItem } from '../types';
+import type { PlaybackDevice, PlaylistSummary, TrackItem } from '../types';
 
 export const PREVIEW_TRACKS: TrackItem[] = [
   {
@@ -43,6 +43,30 @@ export const PREVIEW_TRACKS: TrackItem[] = [
   },
 ];
 
+export const PREVIEW_PLAYLISTS: PlaylistSummary[] = [
+  {
+    id: 'preview-pl-1',
+    uri: 'spotify:playlist:previewpl1',
+    name: 'Late Night Drive',
+    trackCount: 3,
+    artworkUrl: '/src/assets/images/album_midnight_drive_1795865207925.jpg',
+    ownerName: 'Preview',
+  },
+  {
+    id: 'preview-pl-2',
+    uri: 'spotify:playlist:previewpl2',
+    name: 'Deep Focus Sessions',
+    trackCount: 2,
+    artworkUrl: '/src/assets/images/album_deep_current_1795865209060.jpg',
+    ownerName: 'Preview',
+  },
+];
+
+export const PREVIEW_PLAYLIST_TRACKS: Record<string, TrackItem[]> = {
+  'preview-pl-1': [PREVIEW_TRACKS[0], PREVIEW_TRACKS[1], PREVIEW_TRACKS[3]],
+  'preview-pl-2': [PREVIEW_TRACKS[2], PREVIEW_TRACKS[1]],
+};
+
 export const PREVIEW_DEVICES: PlaybackDevice[] = [
   {
     id: 'dev-pixel-9',
@@ -50,6 +74,7 @@ export const PREVIEW_DEVICES: PlaybackDevice[] = [
     type: 'Smartphone',
     isActive: true,
     volumePercent: 68,
+    supportsVolume: true,
   },
   {
     id: 'dev-buds',
@@ -57,6 +82,7 @@ export const PREVIEW_DEVICES: PlaybackDevice[] = [
     type: 'Speaker',
     isActive: false,
     volumePercent: 55,
+    supportsVolume: true,
   },
   {
     id: 'dev-desktop',
@@ -64,5 +90,6 @@ export const PREVIEW_DEVICES: PlaybackDevice[] = [
     type: 'Computer',
     isActive: false,
     volumePercent: 80,
+    supportsVolume: true,
   },
 ];

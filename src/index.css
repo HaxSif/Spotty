@@ -1,8 +1,8 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-sans: "Roboto", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 @layer base {
@@ -30,6 +30,34 @@
 }
 .watch-scroll::-webkit-scrollbar {
   display: none;
+}
+
+@keyframes spotty-splash-ring {
+  0% {
+    stroke-dashoffset: var(--splash-circumference, 1401.15);
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes spotty-splash-enter {
+  0% {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.spotty-splash-ring {
+  animation: spotty-splash-ring 2950ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.spotty-splash-enter {
+  animation: spotty-splash-enter 560ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
