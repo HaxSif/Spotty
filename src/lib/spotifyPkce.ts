@@ -231,17 +231,24 @@ export async function handleNativePkceCallbackUrl(url: string): Promise<NativePk
   try {
     await Browser.close();
   } catch {
-    // Browser may already be closed
+    // Browser may already be closed or Browser.close is unsupported on Android Custom Tabs
   }
 
-  const parsed = new URL(url);
-  const error = parsed.searchParams.get('error');
+  const queryIndex = url.indexOf('?');
+  const hashIndex = url.indexOf('#');
+  const rawQuery =
+    queryIndex >= 0
+      ? url.slice(queryIndex + 1, hashIndex > queryIndex ? hashIndex : undefined)
+      : '';
+  const searchParams = new URLSearchParams(rawQuery);
+
+  const error = searchParams.get('error');
   if (error) {
     throw new Error(`Spotify sign-in cancelled (${error})`);
   }
 
-  const code = parsed.searchParams.get('code')?.trim() || '';
-  const state = parsed.searchParams.get('state')?.trim() || '';
+  const code = (searchParams.get('code') || '').trim();
+  const state = (searchParams.get('state') || '').trim();
 
   let pending: PendingPkce | null = null;
   try {
@@ -270,7 +277,16 @@ export async function handleNativePkceCallbackUrl(url: string): Promise<NativePk
   });
 
   if (!res.ok) {
-    throw new Error('Spotify rejected the sign-in code.');
+    let reason = `HTTP ${res.status}`;
+    try {
+      const errBody = (await res.json()) as { error_description?: string; error?: string };
+      if (errBody.error_description || errBody.error) {
+        reason = errBody.error_description || errBody.error || reason;
+      }
+    } catch {
+      // Non-JSON error body
+    }
+    throw new Error(`Spotify sign-in failed (${reason})`);
   }
 
   const data = (await res.json()) as {
