@@ -452,7 +452,7 @@ export function WatchController({
           {screen === 'player' && (
             <div className="w-full h-full flex flex-col justify-between pt-[26px] pb-[30px]">
               {/* Top Curve Header: Digital Clock & Source */}
-              <div className="flex items-center justify-center gap-2 text-[13px] tracking-[0.01em]">
+              <div className="flex items-center justify-center space-x-2 text-[13px] tracking-[0.01em]">
                 <span className="font-mono tabular-nums font-semibold text-[#F5F7FA]">
                   {clockText}
                 </span>
@@ -465,7 +465,7 @@ export function WatchController({
               </div>
 
               {/* Track Info Lockup */}
-              <div className="px-[54px] flex items-center gap-3.5 mt-1">
+              <div className="px-[54px] flex items-center space-x-3.5 mt-1">
                 <div className="w-[62px] h-[62px] rounded-2xl overflow-hidden shrink-0 ring-1 ring-white/12">
                   <AlbumArt
                     src={playback.track.artworkUrl}
@@ -528,7 +528,7 @@ export function WatchController({
               </div>
 
               {/* Primary Ergonomic Thumb Transport Controls */}
-              <div className="flex items-center justify-center gap-6 px-[30px]">
+              <div className="flex items-center justify-center space-x-6 px-[30px]">
                 <button
                   type="button"
                   onClick={onPrevious}
@@ -562,7 +562,7 @@ export function WatchController({
               </div>
 
               {/* Lower Secondary Arc Controls (5x 46px targets within 262px safe circular chord) */}
-              <div className="flex items-center justify-center gap-2 px-[56px]">
+              <div className="flex items-center justify-center space-x-2 px-[56px]">
                 <button
                   type="button"
                   onClick={onToggleLike}
@@ -721,7 +721,7 @@ export function WatchController({
               <div className="watch-scroll flex-1 overflow-y-auto px-[44px] pb-[52px] space-y-2">
                 {libraryTab === 'liked' ? (
                   likedLoading && likedTracks.length === 0 ? (
-                    <div className="py-12 flex flex-col items-center justify-center gap-2 text-[#9AA2AE]">
+                    <div className="py-12 flex flex-col items-center justify-center space-y-2 text-[#9AA2AE]">
                       <Loader2 className="w-5 h-5 animate-spin text-[#1DB954]" />
                       <span className="text-[12px]">Loading Liked Songs...</span>
                     </div>
@@ -743,7 +743,7 @@ export function WatchController({
                               onSelectTrack(item, likedTracks.slice(idx + 1, idx + 25));
                               setScreen('player');
                             }}
-                            className={`w-full min-h-[58px] px-3 py-2 rounded-2xl flex items-center gap-3 text-left transition-colors active:scale-[0.98] ${
+                            className={`w-full min-h-[58px] px-3 py-2 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
                               isCurrent
                                 ? 'bg-[#1DB954]/16 ring-1 ring-[#1DB954]/40'
                                 : 'bg-white/[0.06] hover:bg-white/[0.11]'
@@ -778,7 +778,7 @@ export function WatchController({
                           type="button"
                           disabled={likedLoadingMore}
                           onClick={onLoadMoreLiked}
-                          className="w-full min-h-[46px] mt-1 rounded-2xl bg-white/[0.08] hover:bg-white/[0.14] text-[12px] font-semibold text-white flex items-center justify-center gap-2 transition-colors"
+                          className="w-full min-h-[46px] mt-1 rounded-2xl bg-white/[0.08] hover:bg-white/[0.14] text-[12px] font-semibold text-white flex items-center justify-center space-x-2 transition-colors"
                         >
                           {likedLoadingMore ? (
                             <>
@@ -803,7 +803,7 @@ export function WatchController({
                           onSelectTrack(item, queue.slice(idx + 1, idx + 25));
                           setScreen('player');
                         }}
-                        className={`w-full min-h-[58px] px-3 py-2 rounded-2xl flex items-center gap-3 text-left transition-colors active:scale-[0.98] ${
+                        className={`w-full min-h-[58px] px-3 py-2 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
                           isCurrent
                             ? 'bg-[#1DB954]/16 ring-1 ring-[#1DB954]/40'
                             : 'bg-white/[0.06] hover:bg-white/[0.11]'
@@ -896,7 +896,7 @@ export function WatchController({
               {/* Search Results List */}
               <div className="watch-scroll flex-1 overflow-y-auto px-[44px] pb-[52px] space-y-2">
                 {searchLoading ? (
-                  <div className="py-10 flex flex-col items-center justify-center gap-2 text-[#9AA2AE]">
+                  <div className="py-10 flex flex-col items-center justify-center space-y-2 text-[#9AA2AE]">
                     <Loader2 className="w-5 h-5 animate-spin text-[#1DB954]" />
                     <span className="text-[12px]">Searching Spotify...</span>
                   </div>
@@ -920,7 +920,7 @@ export function WatchController({
                           onSelectTrack(item);
                           setScreen('player');
                         }}
-                        className={`w-full min-h-[58px] px-3 py-2 rounded-2xl flex items-center gap-3 text-left transition-colors active:scale-[0.98] ${
+                        className={`w-full min-h-[58px] px-3 py-2 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
                           isCurrent
                             ? 'bg-[#1DB954]/16 ring-1 ring-[#1DB954]/40'
                             : 'bg-white/[0.06] hover:bg-white/[0.11]'
@@ -990,7 +990,7 @@ export function WatchController({
                 </div>
 
                 {/* Big glove/wrist friendly - / Mute / + buttons */}
-                <div className="flex items-center justify-center gap-5 mt-6">
+                <div className="flex items-center justify-center space-x-5 mt-6">
                   <button
                     type="button"
                     onClick={() => onAdjustVolume(-10)}
@@ -1056,7 +1056,7 @@ export function WatchController({
                     type="button"
                     onClick={onToggleShuffle}
                     aria-pressed={playback.shuffle}
-                    className={`min-h-[48px] px-3 rounded-2xl flex items-center justify-center gap-2 text-[13px] font-semibold transition-colors active:scale-95 ${
+                    className={`min-h-[48px] px-3 rounded-2xl flex items-center justify-center space-x-2 text-[13px] font-semibold transition-colors active:scale-95 ${
                       playback.shuffle
                         ? 'bg-[#1DB954] text-black'
                         : 'bg-white/[0.08] text-white hover:bg-white/[0.14]'
@@ -1069,7 +1069,7 @@ export function WatchController({
                   <button
                     type="button"
                     onClick={onCycleRepeat}
-                    className={`min-h-[48px] px-3 rounded-2xl flex items-center justify-center gap-2 text-[13px] font-semibold transition-colors active:scale-95 ${
+                    className={`min-h-[48px] px-3 rounded-2xl flex items-center justify-center space-x-2 text-[13px] font-semibold transition-colors active:scale-95 ${
                       playback.repeat !== 'off'
                         ? 'bg-[#1DB954] text-black'
                         : 'bg-white/[0.08] text-white hover:bg-white/[0.14]'
@@ -1107,7 +1107,7 @@ export function WatchController({
                             onTransferDevice(device.id);
                             setScreen('player');
                           }}
-                          className={`w-full min-h-[54px] px-3.5 rounded-2xl flex items-center gap-3 text-left transition-colors active:scale-[0.98] ${
+                          className={`w-full min-h-[54px] px-3.5 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
                             device.isActive
                               ? 'bg-[#1DB954]/16 ring-1 ring-[#1DB954]/40 text-[#1DB954]'
                               : 'bg-white/[0.06] hover:bg-white/[0.12] text-white'
