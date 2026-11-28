@@ -1,19 +1,144 @@
-import { useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { Disc3 } from 'lucide-react';
+import {
+  btProxyImageDataUrl,
+  canProxySpotifyOverBluetooth,
+  getCachedBtImageDataUrl,
+  isAllowedSpotifyImageUrl,
+} from '../lib/pulseBluetooth';
 
 interface AlbumArtProps {
   src: string;
   alt: string;
   className?: string;
+  btSize?: number;
+  priority?: 'high' | 'normal';
+  lazy?: boolean;
 }
 
-export function AlbumArt({ src, alt, className = '' }: AlbumArtProps) {
+export const AlbumArt = memo(function AlbumArt({
+  src,
+  alt,
+  className = '',
+  btSize = 160,
+  priority = 'normal',
+  lazy = false,
+}: AlbumArtProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState<boolean>(() => !lazy || typeof IntersectionObserver === 'undefined');
+  const [resolvedSrc, setResolvedSrc] = useState<string>(() => {
+    if (!src) return '';
+    if (src.startsWith('data:') || !src.startsWith('https://')) return src;
+    const cached = getCachedBtImageDataUrl(src, btSize);
+    if (cached) return cached;
+    const watchOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    return watchOffline ? '' : src;
+  });
   const [failed, setFailed] = useState(false);
 
-  if (!src || failed) {
+  // Lazy-observe list thumbnails so off-screen rows don't flood Bluetooth RFCOMM
+  useEffect(() => {
+    if (!lazy || inView) return;
+    const node = containerRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') {
+      setInView(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            setInView(true);
+            observer.disconnect();
+            break;
+          }
+        }
+      },
+      { rootMargin: '90px 0px', threshold: 0.01 }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [inView, lazy]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setFailed(false);
+
+    if (!src) {
+      setResolvedSrc('');
+      return;
+    }
+
+    // Already an inline base64 image pushed over Bluetooth or local asset
+    if (src.startsWith('data:') || !src.startsWith('https://')) {
+      setResolvedSrc(src);
+      return;
+    }
+
+    // Instant hit from in-memory Bluetooth artwork LRU cache
+    const cached = getCachedBtImageDataUrl(src, btSize);
+    if (cached) {
+      setResolvedSrc(cached);
+      return;
+    }
+
+    // Wait until row scrolls near the watch viewport before hitting network / Bluetooth
+    if (!inView) {
+      setResolvedSrc('');
+      return;
+    }
+
+    // If watch Wi-Fi is off and Bluetooth phone bridge is active, fetch Spotify artwork over Bluetooth
+    const watchOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    if (watchOffline && canProxySpotifyOverBluetooth() && isAllowedSpotifyImageUrl(src)) {
+      setResolvedSrc('');
+      void btProxyImageDataUrl(src, btSize, priority).then((dataUrl) => {
+        if (cancelled) return;
+        if (dataUrl) {
+          setResolvedSrc(dataUrl);
+          setFailed(false);
+        } else {
+          setFailed(true);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setResolvedSrc(src);
+    return () => {
+      cancelled = true;
+    };
+  }, [btSize, inView, priority, src]);
+
+  const handleImgError = () => {
+    // Fallback to Bluetooth Companion image proxy if direct watch network load failed
+    if (
+      resolvedSrc &&
+      resolvedSrc.startsWith('https://') &&
+      canProxySpotifyOverBluetooth() &&
+      isAllowedSpotifyImageUrl(resolvedSrc)
+    ) {
+      const targetUrl = resolvedSrc;
+      void btProxyImageDataUrl(targetUrl, btSize, priority).then((dataUrl) => {
+        if (dataUrl) {
+          setResolvedSrc(dataUrl);
+          setFailed(false);
+        } else {
+          setFailed(true);
+        }
+      });
+      return;
+    }
+    setFailed(true);
+  };
+
+  if (!resolvedSrc || failed) {
     return (
       <div
-        className={`flex items-center justify-center bg-gradient-to-br from-[#1E242B] to-[#0D1014] text-[#1DB954]/80 ${className}`}
+        ref={containerRef}
+        className={`flex items-center justify-center bg-[#12151A] text-[#1DB954]/80 ${className}`}
         aria-label={alt}
       >
         <Disc3 className="w-1/2 h-1/2" strokeWidth={1.6} />
@@ -23,11 +148,12 @@ export function AlbumArt({ src, alt, className = '' }: AlbumArtProps) {
 
   return (
     <img
-      src={src}
+      src={resolvedSrc}
       alt={alt}
+      decoding="async"
       referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
+      onError={handleImgError}
       className={`object-cover ${className}`}
     />
   );
-}
+});

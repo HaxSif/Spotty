@@ -41,6 +41,31 @@ if (fs.existsSync(manifestPath)) {
     );
   }
 
+  // Prevent Android 8.0 soft keyboard from squishing or shifting the circular 466x466 watch viewport
+  if (manifest.includes('android:windowSoftInputMode=')) {
+    manifest = manifest.replace(
+      /android:windowSoftInputMode="[^"]*"/,
+      'android:windowSoftInputMode="adjustNothing"'
+    );
+  } else {
+    manifest = manifest.replace(
+      '<activity',
+      '<activity\n            android:windowSoftInputMode="adjustNothing"'
+    );
+  }
+
+  // Add Bluetooth permissions for offline Galaxy S25 Companion volume & media control (Android 8.0+)
+  const btPermissions = [
+    '<uses-permission android:name="android.permission.BLUETOOTH" />',
+    '<uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />',
+    '<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />',
+  ];
+  for (const perm of btPermissions) {
+    if (!manifest.includes(perm)) {
+      manifest = manifest.replace('<application', `${perm}\n    <application`);
+    }
+  }
+
   // Add pulse466://callback intent-filter for Spotify OAuth PKCE return
   if (!manifest.includes('android:scheme="pulse466"')) {
     const deepLinkFilter = `
@@ -55,10 +80,45 @@ if (fs.existsSync(manifestPath)) {
   }
 
   fs.writeFileSync(manifestPath, manifest, 'utf8');
-  console.log('Configured pulse466://callback deep link in AndroidManifest.xml');
+  console.log('Configured pulse466://callback deep link and Bluetooth permissions in AndroidManifest.xml');
 }
 
-// 3. Configure pure OLED black window background and fullscreen no-action-bar style
+// 3. Configure pure OLED black window background, native AMOLED cold-launch splash drawable, and fullscreen no-action-bar style
+const drawableDir = path.join(androidDir, 'app/src/main/res/drawable');
+const drawableNodpiDir = path.join(androidDir, 'app/src/main/res/drawable-nodpi');
+fs.mkdirSync(drawableDir, { recursive: true });
+fs.mkdirSync(drawableNodpiDir, { recursive: true });
+
+const emblemSourcePng = path.resolve(
+  process.cwd(),
+  'scripts/android-native/res/mipmap-xxxhdpi/ic_launcher_round.png'
+);
+const hasSplashEmblem = fs.existsSync(emblemSourcePng);
+if (hasSplashEmblem) {
+  fs.copyFileSync(emblemSourcePng, path.join(drawableNodpiDir, 'spotty_splash_emblem.png'));
+}
+
+const launchSplashXml = hasSplashEmblem
+  ? `<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@android:color/black" />
+    <item
+        android:width="112dp"
+        android:height="112dp"
+        android:gravity="center">
+        <bitmap
+            android:gravity="fill"
+            android:src="@drawable/spotty_splash_emblem" />
+    </item>
+</layer-list>
+`
+  : `<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@android:color/black" />
+</layer-list>
+`;
+fs.writeFileSync(path.join(drawableDir, 'launch_splash.xml'), launchSplashXml, 'utf8');
+
 const stylesPath = path.join(androidDir, 'app/src/main/res/values/styles.xml');
 if (fs.existsSync(stylesPath)) {
   const oledStyles = `<?xml version="1.0" encoding="utf-8"?>
@@ -80,11 +140,81 @@ if (fs.existsSync(stylesPath)) {
     </style>
 
     <style name="AppTheme.NoActionBarLaunch" parent="AppTheme.NoActionBar">
-        <item name="android:background">#000000</item>
-        <item name="android:windowBackground">#000000</item>
+        <item name="android:windowBackground">@drawable/launch_splash</item>
     </style>
 </resources>
 `;
   fs.writeFileSync(stylesPath, oledStyles, 'utf8');
-  console.log('Configured OLED black fullscreen theme in styles.xml');
+  console.log('Configured OLED black fullscreen theme + native launch_splash.xml in styles.xml');
+}
+
+// 4. Inject native PulseBluetoothPlugin.java and register it in MainActivity.java
+const javaPkgDir = path.join(androidDir, 'app/src/main/java/com/pulse466/spotify');
+const pluginSource = path.resolve(process.cwd(), 'scripts/android-native/PulseBluetoothPlugin.java');
+if (fs.existsSync(javaPkgDir) && fs.existsSync(pluginSource)) {
+  fs.copyFileSync(pluginSource, path.join(javaPkgDir, 'PulseBluetoothPlugin.java'));
+  const mainActivityJava = `package com.pulse466.spotify;
+
+import android.os.Bundle;
+import com.getcapacitor.BridgeActivity;
+
+public class MainActivity extends BridgeActivity {
+    @Override
+    public void onCreate(Bundle savedInstanceState) {
+        registerPlugin(PulseBluetoothPlugin.class);
+        super.onCreate(savedInstanceState);
+    }
+}
+`;
+  fs.writeFileSync(path.join(javaPkgDir, 'MainActivity.java'), mainActivityJava, 'utf8');
+  console.log('Injected PulseBluetoothPlugin.java and registered plugin in MainActivity.java');
+}
+
+// 5. Ensure Watch launcher name is set to "Spotty Watch" in res/values/strings.xml
+const stringsPath = path.join(androidDir, 'app/src/main/res/values/strings.xml');
+if (fs.existsSync(stringsPath)) {
+  let stringsXml = fs.readFileSync(stringsPath, 'utf8');
+  stringsXml = stringsXml
+    .replace(/<string name="app_name">[^<]*<\/string>/, '<string name="app_name">Spotty Watch</string>')
+    .replace(/<string name="title_activity_main">[^<]*<\/string>/, '<string name="title_activity_main">Spotty Watch</string>');
+  fs.writeFileSync(stringsPath, stringsXml, 'utf8');
+  console.log('Configured app_name = "Spotty Watch" in res/values/strings.xml');
+}
+
+// 6. Install custom Spotty Watch launcher icons (legacy + round + Android 8.0 adaptive icon)
+const customResSrc = path.resolve(process.cwd(), 'scripts/android-native/res');
+const androidResDst = path.join(androidDir, 'app/src/main/res');
+if (fs.existsSync(customResSrc) && fs.existsSync(androidResDst)) {
+  const densities = ['mipmap-mdpi', 'mipmap-hdpi', 'mipmap-xhdpi', 'mipmap-xxhdpi', 'mipmap-xxxhdpi'];
+  for (const density of densities) {
+    const srcDir = path.join(customResSrc, density);
+    const dstDir = path.join(androidResDst, density);
+    if (!fs.existsSync(srcDir)) continue;
+    fs.mkdirSync(dstDir, { recursive: true });
+    for (const existing of fs.readdirSync(dstDir)) {
+      if (existing.startsWith('ic_launcher')) {
+        fs.unlinkSync(path.join(dstDir, existing));
+      }
+    }
+    for (const file of fs.readdirSync(srcDir)) {
+      if (file.endsWith('.png')) {
+        fs.copyFileSync(path.join(srcDir, file), path.join(dstDir, file));
+      }
+    }
+  }
+
+  const valuesDir = path.join(androidResDst, 'values');
+  fs.mkdirSync(valuesDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(valuesDir, 'spotty_launcher_background.xml'),
+    `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="spotty_launcher_background">#0B0C0E</color>\n</resources>\n`,
+    'utf8'
+  );
+
+  const anydpiDir = path.join(androidResDst, 'mipmap-anydpi-v26');
+  fs.mkdirSync(anydpiDir, { recursive: true });
+  const adaptiveXml = `<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n    <background android:drawable="@color/spotty_launcher_background" />\n    <foreground android:drawable="@mipmap/ic_launcher_foreground" />\n</adaptive-icon>\n`;
+  fs.writeFileSync(path.join(anydpiDir, 'ic_launcher.xml'), adaptiveXml, 'utf8');
+  fs.writeFileSync(path.join(anydpiDir, 'ic_launcher_round.xml'), adaptiveXml, 'utf8');
+  console.log('Installed custom Spotty Watch launcher icons & Android 8.0 adaptive icon XML');
 }
