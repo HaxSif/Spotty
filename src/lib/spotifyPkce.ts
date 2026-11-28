@@ -1,6 +1,28 @@
 import { Capacitor } from '@capacitor/core';
 import { Browser } from '@capacitor/browser';
-import type { PlaybackDevice, PlaybackState, RepeatMode, TrackItem } from '../types';
+import { btProxySpotifyFetch, canProxySpotifyOverBluetooth } from './pulseBluetooth';
+import type {
+  PlaybackDevice,
+  PlaybackState,
+  PlaylistSummary,
+  RepeatMode,
+  TrackItem,
+} from '../types';
+
+async function smartSpotifyFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const watchOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (watchOffline && canProxySpotifyOverBluetooth()) {
+    return btProxySpotifyFetch(url, init);
+  }
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    if (canProxySpotifyOverBluetooth()) {
+      return btProxySpotifyFetch(url, init);
+    }
+    throw err;
+  }
+}
 
 const SPOTIFY_AUTH_URL = 'https://accounts.spotify.com/authorize';
 const SPOTIFY_TOKEN_URL = 'https://accounts.spotify.com/api/token';
@@ -14,6 +36,8 @@ const SPOTIFY_SCOPES = [
   'user-read-currently-playing',
   'user-library-read',
   'user-library-modify',
+  'playlist-read-private',
+  'playlist-read-collaborative',
   'user-read-private',
 ].join(' ');
 
@@ -231,17 +255,24 @@ export async function handleNativePkceCallbackUrl(url: string): Promise<NativePk
   try {
     await Browser.close();
   } catch {
-    // Browser may already be closed
+    // Browser may already be closed or Browser.close is unsupported on Android Custom Tabs
   }
 
-  const parsed = new URL(url);
-  const error = parsed.searchParams.get('error');
+  const queryIndex = url.indexOf('?');
+  const hashIndex = url.indexOf('#');
+  const rawQuery =
+    queryIndex >= 0
+      ? url.slice(queryIndex + 1, hashIndex > queryIndex ? hashIndex : undefined)
+      : '';
+  const searchParams = new URLSearchParams(rawQuery);
+
+  const error = searchParams.get('error');
   if (error) {
     throw new Error(`Spotify sign-in cancelled (${error})`);
   }
 
-  const code = parsed.searchParams.get('code')?.trim() || '';
-  const state = parsed.searchParams.get('state')?.trim() || '';
+  const code = (searchParams.get('code') || '').trim();
+  const state = (searchParams.get('state') || '').trim();
 
   let pending: PendingPkce | null = null;
   try {
@@ -257,7 +288,7 @@ export async function handleNativePkceCallbackUrl(url: string): Promise<NativePk
   }
 
   const clientId = getNativeClientId();
-  const res = await fetch(SPOTIFY_TOKEN_URL, {
+  const res = await smartSpotifyFetch(SPOTIFY_TOKEN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -270,7 +301,16 @@ export async function handleNativePkceCallbackUrl(url: string): Promise<NativePk
   });
 
   if (!res.ok) {
-    throw new Error('Spotify rejected the sign-in code.');
+    let reason = `HTTP ${res.status}`;
+    try {
+      const errBody = (await res.json()) as { error_description?: string; error?: string };
+      if (errBody.error_description || errBody.error) {
+        reason = errBody.error_description || errBody.error || reason;
+      }
+    } catch {
+      // Non-JSON error body
+    }
+    throw new Error(`Spotify sign-in failed (${reason})`);
   }
 
   const data = (await res.json()) as {
@@ -281,7 +321,7 @@ export async function handleNativePkceCallbackUrl(url: string): Promise<NativePk
 
   let displayName = 'Spotify User';
   try {
-    const meRes = await fetch(`${SPOTIFY_API_BASE}/me`, {
+    const meRes = await smartSpotifyFetch(`${SPOTIFY_API_BASE}/me`, {
       headers: { Authorization: `Bearer ${data.access_token}` },
     });
     if (meRes.ok) {
@@ -306,7 +346,7 @@ async function ensureFreshNativeTokens(tokens: NativePkceTokens): Promise<Native
   if (Date.now() < tokens.expiresAt) return tokens;
 
   const clientId = getNativeClientId();
-  const res = await fetch(SPOTIFY_TOKEN_URL, {
+  const res = await smartSpotifyFetch(SPOTIFY_TOKEN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -348,7 +388,7 @@ export async function nativeSpotifyRequest(
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  const response = await fetch(`${SPOTIFY_API_BASE}${endpointPath}`, {
+  const response = await smartSpotifyFetch(`${SPOTIFY_API_BASE}${endpointPath}`, {
     ...options,
     headers,
   });
@@ -380,6 +420,7 @@ export async function nativeFetchState(
       type: string;
       volume_percent: number | null;
       is_active: boolean;
+      supports_volume?: boolean;
     };
     item?: {
       id: string;
@@ -426,6 +467,7 @@ export async function nativeFetchState(
                 type: data.device.type,
                 isActive: Boolean(data.device.is_active),
                 volumePercent: data.device.volume_percent ?? 65,
+                supportsVolume: data.device.supports_volume !== false,
               }
             : null,
           track: {
@@ -454,6 +496,7 @@ export async function nativeFetchDevices(
       type: string;
       is_active: boolean;
       volume_percent: number | null;
+      supports_volume?: boolean;
     }>;
   };
   return {
@@ -466,6 +509,7 @@ export async function nativeFetchDevices(
         type: d.type,
         isActive: Boolean(d.is_active),
         volumePercent: d.volume_percent ?? 65,
+        supportsVolume: d.supports_volume !== false,
       })),
   };
 }
@@ -555,12 +599,23 @@ export async function nativeSearchTracks(
   tokens: NativePkceTokens,
   query: string
 ): Promise<{ tracks: TrackItem[]; tokens: NativePkceTokens }> {
+  // Spotify 2026 Web API caps /search limit at 10 in Development Mode
   const { response, tokens: nextTokens } = await nativeSpotifyRequest(
     tokens,
-    `/search?q=${encodeURIComponent(query)}&type=track&limit=15`
+    `/search?q=${encodeURIComponent(query)}&type=track&limit=10`
   );
+  if (response.status === 401) {
+    throw new Error('AUTH_EXPIRED');
+  }
   if (!response.ok) {
-    throw new Error('Spotify search failed');
+    let detail = `HTTP ${response.status}`;
+    try {
+      const errBody = (await response.json()) as { error?: { message?: string } };
+      if (errBody.error?.message) detail = errBody.error.message;
+    } catch {
+      // Ignore parse error
+    }
+    throw new Error(`Spotify search failed (${detail})`);
   }
   const data = (await response.json()) as {
     tracks?: {
@@ -571,13 +626,13 @@ export async function nativeSearchTracks(
         duration_ms: number;
         artists?: Array<{ name: string }>;
         album?: { name: string; images?: Array<{ url: string }> };
-      }>;
+      } | null>;
     };
   };
   return {
     tokens: nextTokens,
     tracks: (data.tracks?.items || [])
-      .filter((item) => Boolean(item && item.id && item.uri))
+      .filter((item): item is NonNullable<typeof item> => Boolean(item && item.id && item.uri))
       .map((item) => ({
         id: item.id,
         uri: item.uri,
@@ -593,12 +648,174 @@ export async function nativeSearchTracks(
   };
 }
 
+export async function nativeFetchPlaylists(
+  tokens: NativePkceTokens
+): Promise<{ playlists: PlaylistSummary[]; tokens: NativePkceTokens; needsReconnect?: boolean }> {
+  const { response, tokens: nextTokens } = await nativeSpotifyRequest(tokens, '/me/playlists?limit=20');
+  if (response.status === 401) {
+    throw new Error('AUTH_EXPIRED');
+  }
+  if (response.status === 403) {
+    return { playlists: [], tokens: nextTokens, needsReconnect: true };
+  }
+  if (!response.ok) {
+    throw new Error('Could not load playlists');
+  }
+  const data = (await response.json()) as {
+    items?: Array<{
+      id: string;
+      uri: string;
+      name: string;
+      images?: Array<{ url: string }>;
+      tracks?: { total?: number };
+      items?: { total?: number };
+      owner?: { display_name?: string };
+    } | null>;
+  };
+  return {
+    tokens: nextTokens,
+    playlists: (data.items || [])
+      .filter((pl): pl is NonNullable<typeof pl> => Boolean(pl && pl.id && pl.uri))
+      .map((pl) => ({
+        id: pl.id,
+        uri: pl.uri,
+        name: pl.name || 'Untitled Playlist',
+        trackCount: pl.items?.total ?? pl.tracks?.total ?? 0,
+        artworkUrl: pl.images?.[pl.images.length - 1]?.url || pl.images?.[0]?.url || '',
+        ownerName: pl.owner?.display_name || undefined,
+      })),
+  };
+}
+
+export async function nativeFetchPlaylistTracks(
+  tokens: NativePkceTokens,
+  playlistId: string,
+  offset: number
+): Promise<{ tracks: TrackItem[]; total: number; nextOffset: number | null; tokens: NativePkceTokens }> {
+  const limit = 25;
+  // Spotify 2026 Web API uses /playlists/{id}/items (fall back to /tracks if needed)
+  let result = await nativeSpotifyRequest(
+    tokens,
+    `/playlists/${encodeURIComponent(playlistId)}/items?limit=${limit}&offset=${offset}`
+  );
+  if (result.response.status === 404) {
+    result = await nativeSpotifyRequest(
+      result.tokens,
+      `/playlists/${encodeURIComponent(playlistId)}/tracks?limit=${limit}&offset=${offset}`
+    );
+  }
+  const { response, tokens: nextTokens } = result;
+  if (response.status === 401) {
+    throw new Error('AUTH_EXPIRED');
+  }
+  if (!response.ok) {
+    throw new Error('Could not load playlist tracks');
+  }
+  type RawTrack = {
+    id: string;
+    uri: string;
+    name: string;
+    type?: string;
+    duration_ms: number;
+    artists?: Array<{ name: string }>;
+    album?: { name: string; images?: Array<{ url: string }> };
+  };
+  const data = (await response.json()) as {
+    total?: number;
+    next?: string | null;
+    items?: Array<{ item?: RawTrack | null; track?: RawTrack | null } | null>;
+  };
+  const tracks = (data.items || [])
+    .map((entry) => entry?.item || entry?.track || null)
+    .filter((item): item is RawTrack => Boolean(item && item.id && item.uri && item.uri.startsWith('spotify:track:')))
+    .map((item) => ({
+      id: item.id,
+      uri: item.uri,
+      title: item.name,
+      artist: item.artists?.map((a) => a.name).join(', ') || 'Unknown Artist',
+      album: item.album?.name || '',
+      durationMs: item.duration_ms || 0,
+      artworkUrl:
+        item.album?.images?.[item.album.images.length - 1]?.url ||
+        item.album?.images?.[0]?.url ||
+        '',
+    }));
+  return {
+    tokens: nextTokens,
+    tracks,
+    total: data.total ?? tracks.length,
+    nextOffset: data.next ? offset + limit : null,
+  };
+}
+
+export async function nativeSetVolume(
+  tokens: NativePkceTokens,
+  volumePercent: number,
+  deviceId?: string
+): Promise<{ tokens: NativePkceTokens }> {
+  const clamped = Math.max(0, Math.min(100, Math.round(volumePercent)));
+  const runVolume = (t: NativePkceTokens, devId?: string) =>
+    nativeSpotifyRequest(
+      t,
+      `/me/player/volume?volume_percent=${clamped}${devId ? `&device_id=${encodeURIComponent(devId)}` : ''}`,
+      { method: 'PUT' }
+    );
+
+  let { response, tokens: nextTokens } = await runVolume(tokens, deviceId);
+
+  if (response.status === 404 && !deviceId) {
+    const devResult = await nativeFetchDevices(nextTokens);
+    nextTokens = devResult.tokens;
+    const preferred =
+      devResult.devices.find((d) => d.isActive) ||
+      devResult.devices.find((d) => d.supportsVolume !== false) ||
+      devResult.devices[0];
+    if (preferred) {
+      const retry = await runVolume(nextTokens, preferred.id);
+      response = retry.response;
+      nextTokens = retry.tokens;
+    }
+  }
+
+  if (response.status === 401) {
+    throw new Error('AUTH_EXPIRED');
+  }
+
+  if (!response.ok && response.status !== 204) {
+    let reason = '';
+    try {
+      const errBody = (await response.json()) as { error?: { reason?: string; message?: string } };
+      reason = errBody.error?.reason || errBody.error?.message || '';
+    } catch {
+      // Ignore parse error
+    }
+    if (reason === 'VOLUME_CONTROL_DISALLOW' || response.status === 403) {
+      throw new Error('This device blocks remote Spotify volume');
+    }
+    if (response.status === 404) {
+      throw new Error('Open Spotify on your phone first');
+    }
+    throw new Error('Volume control failed');
+  }
+
+  return { tokens: nextTokens };
+}
+
 export async function nativePlayTracks(
   tokens: NativePkceTokens,
   uris?: string[],
-  deviceId?: string
+  deviceId?: string,
+  contextUri?: string,
+  offsetUri?: string
 ): Promise<{ targetDeviceName: string | null; tokens: NativePkceTokens }> {
-  const body = uris && uris.length > 0 ? JSON.stringify({ uris }) : undefined;
+  let body: string | undefined;
+  if (contextUri) {
+    body = JSON.stringify(
+      offsetUri ? { context_uri: contextUri, offset: { uri: offsetUri } } : { context_uri: contextUri }
+    );
+  } else if (uris && uris.length > 0) {
+    body = JSON.stringify({ uris });
+  }
   const runPlay = (t: NativePkceTokens, devId?: string) =>
     nativeSpotifyRequest(t, `/me/player/play${devId ? `?device_id=${encodeURIComponent(devId)}` : ''}`, {
       method: 'PUT',

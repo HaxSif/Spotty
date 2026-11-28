@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { App as CapacitorApp } from '@capacitor/app';
-import { PREVIEW_DEVICES, PREVIEW_TRACKS } from '../data/previewTracks';
+import {
+  PREVIEW_DEVICES,
+  PREVIEW_PLAYLIST_TRACKS,
+  PREVIEW_PLAYLISTS,
+  PREVIEW_TRACKS,
+} from '../data/previewTracks';
 import {
   getNativeClientId,
   handleNativePkceCallbackUrl,
@@ -9,19 +14,37 @@ import {
   NATIVE_REDIRECT_URI,
   nativeFetchDevices,
   nativeFetchLiked,
+  nativeFetchPlaylists,
+  nativeFetchPlaylistTracks,
   nativeFetchQueue,
   nativeFetchState,
   nativePlayTracks,
   nativeSearchTracks,
+  nativeSetVolume,
   nativeSpotifyRequest,
   saveNativeTokens,
   startNativePkceLogin,
   type NativePkceTokens,
 } from '../lib/spotifyPkce';
+import {
+  btAddStateListener,
+  btAddStatusListener,
+  btConnect,
+  btDisconnect,
+  btGetPairedDevices,
+  btGetStatus,
+  btSendCommand,
+  isBluetoothPluginAvailable,
+} from '../lib/pulseBluetooth';
 import type {
   AuthStatus,
+  BluetoothDeviceItem,
+  BluetoothPlaybackSnapshot,
+  BluetoothStatus,
+  ConnectionMode,
   PlaybackDevice,
   PlaybackState,
+  PlaylistSummary,
   RepeatMode,
   TrackItem,
 } from '../types';
@@ -103,14 +126,44 @@ export function useSpotifyController() {
   const [liveLikedNextOffset, setLiveLikedNextOffset] = useState<number | null>(null);
   const [likedLoading, setLikedLoading] = useState(false);
   const [likedLoadingMore, setLikedLoadingMore] = useState(false);
+  const [livePlaylists, setLivePlaylists] = useState<PlaylistSummary[]>([]);
+  const [playlistsLoading, setPlaylistsLoading] = useState(false);
+  const [playlistsNeedsReconnect, setPlaylistsNeedsReconnect] = useState(false);
+  const [playlistTracks, setPlaylistTracks] = useState<TrackItem[]>([]);
+  const [playlistTotal, setPlaylistTotal] = useState(0);
+  const [playlistNextOffset, setPlaylistNextOffset] = useState<number | null>(null);
+  const [playlistTracksLoading, setPlaylistTracksLoading] = useState(false);
+  const [playlistTracksLoadingMore, setPlaylistTracksLoadingMore] = useState(false);
   const [searchResults, setSearchResults] = useState<TrackItem[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [volumeError, setVolumeError] = useState<string | null>(null);
   const [noActiveDevice, setNoActiveDevice] = useState(false);
+
+  // Native Bluetooth Companion state (offline Galaxy S25 media + real AudioManager volume)
+  const [btStatus, setBtStatus] = useState<BluetoothStatus>({
+    available: isNativeApp && isBluetoothPluginAvailable(),
+    enabled: false,
+    connected: false,
+    connecting: false,
+    deviceName: null,
+    deviceAddress: null,
+    lastError: null,
+  });
+  const [btState, setBtState] = useState<BluetoothPlaybackSnapshot | null>(null);
+  const [btPairedDevices, setBtPairedDevices] = useState<BluetoothDeviceItem[]>([]);
+  const [btLoadingDevices, setBtLoadingDevices] = useState(false);
+  const btArtworkCacheRef = useRef<{ key: string; url: string }>({ key: '', url: '' });
+  const prevBtConnectedRef = useRef<boolean>(false);
 
   const feedbackTimerRef = useRef<number | null>(null);
   const claimPollRef = useRef<number | null>(null);
   const popupWatchRef = useRef<number | null>(null);
   const likedNextOffsetRef = useRef<number | null>(null);
+  const playlistNextOffsetRef = useRef<number | null>(null);
+  const activePlaylistIdRef = useRef<string | null>(null);
+  const volumeLockUntilRef = useRef<number>(0);
+  const volumeDebounceRef = useRef<number | null>(null);
 
   const stopPendingAuthWatchers = useCallback(() => {
     if (claimPollRef.current) {
@@ -204,15 +257,21 @@ export function useSpotifyController() {
     return () => stopPendingAuthWatchers();
   }, [refreshAuthStatus, stopPendingAuthWatchers]);
 
-  // Native Android APK: listen for pulse466://callback deep link return from Spotify
+  // Native Android APK: listen for pulse466://callback deep link return (warm & cold-start)
+  const handledCallbackUrlRef = useRef<string | null>(null);
   useEffect(() => {
     if (!isNativeApp) return;
 
     let active = true;
-    const listenerPromise = CapacitorApp.addListener('appUrlOpen', async (event) => {
-      if (!active || !event.url.startsWith(NATIVE_REDIRECT_URI)) return;
+
+    const processCallbackUrl = async (url: string) => {
+      if (!active || !url.startsWith(NATIVE_REDIRECT_URI)) return;
+      if (handledCallbackUrlRef.current === url) return;
+      handledCallbackUrlRef.current = url;
+      setIsConnecting(true);
+      showFeedback('Linking Spotify...');
       try {
-        const tokens = await handleNativePkceCallbackUrl(event.url);
+        const tokens = await handleNativePkceCallbackUrl(url);
         if (tokens && active) {
           nativeTokensRef.current = tokens;
           setNativeTokens(tokens);
@@ -231,11 +290,40 @@ export function useSpotifyController() {
           showFeedback(err instanceof Error ? err.message : 'Spotify sign-in failed');
         }
       }
+    };
+
+    const urlListenerPromise = CapacitorApp.addListener('appUrlOpen', (event) => {
+      void processCallbackUrl(event.url);
+    });
+
+    // Recover callback if Android 8.0 killed and relaunched the WebView while Chrome was open
+    void CapacitorApp.getLaunchUrl()
+      .then((launch) => {
+        if (launch?.url) {
+          void processCallbackUrl(launch.url);
+        }
+      })
+      .catch(() => {
+        // Ignore if getLaunchUrl is unavailable
+      });
+
+    // Reset stuck "Opening Spotify..." if user backed out of browser without approving
+    let resumeResetTimer: number | null = null;
+    const stateListenerPromise = CapacitorApp.addListener('appStateChange', ({ isActive }) => {
+      if (!isActive || !active) return;
+      if (resumeResetTimer) window.clearTimeout(resumeResetTimer);
+      resumeResetTimer = window.setTimeout(() => {
+        if (active && !nativeTokensRef.current) {
+          setIsConnecting(false);
+        }
+      }, 2200);
     });
 
     return () => {
       active = false;
-      void listenerPromise.then((handle) => handle.remove());
+      if (resumeResetTimer) window.clearTimeout(resumeResetTimer);
+      void urlListenerPromise.then((handle) => handle.remove());
+      void stateListenerPromise.then((handle) => handle.remove());
     };
   }, [isNativeApp, showFeedback]);
 
@@ -261,7 +349,12 @@ export function useSpotifyController() {
             setNativeTokens(result.tokens);
           }
           if (result.active && result.playback) {
-            setLiveState(result.playback);
+            setLiveState((prev) => {
+              const keepLocalVolume = prev && Date.now() < volumeLockUntilRef.current;
+              return keepLocalVolume
+                ? { ...result.playback!, volumePercent: prev.volumePercent }
+                : result.playback!;
+            });
             setNoActiveDevice(false);
           } else {
             setNoActiveDevice(true);
@@ -291,7 +384,12 @@ export function useSpotifyController() {
         if (!res.ok) return;
         const data = (await res.json()) as { active: boolean; playback: PlaybackState | null };
         if (data.active && data.playback) {
-          setLiveState(data.playback);
+          setLiveState((prev) => {
+            const keepLocalVolume = prev && Date.now() < volumeLockUntilRef.current;
+            return keepLocalVolume
+              ? { ...data.playback!, volumePercent: prev.volumePercent }
+              : data.playback!;
+          });
           setNoActiveDevice(false);
         } else {
           setNoActiveDevice(true);
@@ -491,14 +589,169 @@ export function useSpotifyController() {
     [authHeaders, isNativeApp, sessionToken, showFeedback]
   );
 
+  const refreshPlaylists = useCallback(async () => {
+    if (isNativeApp) {
+      const tokens = nativeTokensRef.current;
+      if (!tokens) return;
+      setPlaylistsLoading(true);
+      try {
+        const data = await nativeFetchPlaylists(tokens);
+        if (data.tokens !== tokens) {
+          nativeTokensRef.current = data.tokens;
+          setNativeTokens(data.tokens);
+        }
+        setPlaylistsNeedsReconnect(Boolean(data.needsReconnect));
+        setLivePlaylists(data.playlists);
+      } catch (err) {
+        if (err instanceof Error && err.message === 'AUTH_EXPIRED') {
+          handleNativeAuthExpired();
+        } else {
+          showFeedback('Could not load playlists');
+        }
+      } finally {
+        setPlaylistsLoading(false);
+      }
+      return;
+    }
+
+    if (!sessionToken) return;
+    setPlaylistsLoading(true);
+    try {
+      const res = await fetch('/api/spotify/playlists', { headers: authHeaders() });
+      if (res.status === 403) {
+        setPlaylistsNeedsReconnect(true);
+        setLivePlaylists([]);
+        return;
+      }
+      if (!res.ok) {
+        showFeedback('Could not load playlists');
+        return;
+      }
+      const data = (await res.json()) as { playlists: PlaylistSummary[] };
+      setPlaylistsNeedsReconnect(false);
+      setLivePlaylists(data.playlists || []);
+    } catch {
+      showFeedback('Network error loading playlists');
+    } finally {
+      setPlaylistsLoading(false);
+    }
+  }, [authHeaders, handleNativeAuthExpired, isNativeApp, sessionToken, showFeedback]);
+
+  const fetchPlaylistTracks = useCallback(
+    async (playlistId: string, append = false) => {
+      activePlaylistIdRef.current = playlistId;
+      const offset = append && playlistNextOffsetRef.current !== null ? playlistNextOffsetRef.current : 0;
+
+      if (isNativeApp) {
+        const tokens = nativeTokensRef.current;
+        if (!tokens) {
+          const previewList = PREVIEW_PLAYLIST_TRACKS[playlistId] || PREVIEW_TRACKS;
+          setPlaylistTracks(previewList);
+          setPlaylistTotal(previewList.length);
+          playlistNextOffsetRef.current = null;
+          setPlaylistNextOffset(null);
+          return;
+        }
+        if (append) setPlaylistTracksLoadingMore(true);
+        else setPlaylistTracksLoading(true);
+        try {
+          const data = await nativeFetchPlaylistTracks(tokens, playlistId, offset);
+          if (data.tokens !== tokens) {
+            nativeTokensRef.current = data.tokens;
+            setNativeTokens(data.tokens);
+          }
+          if (activePlaylistIdRef.current !== playlistId) return;
+          setPlaylistTracks((prev) => {
+            if (!append) return data.tracks;
+            const seen = new Set(prev.map((t) => t.id));
+            const merged = [...prev];
+            for (const track of data.tracks) {
+              if (!seen.has(track.id)) {
+                seen.add(track.id);
+                merged.push(track);
+              }
+            }
+            return merged;
+          });
+          setPlaylistTotal(data.total);
+          playlistNextOffsetRef.current = data.nextOffset;
+          setPlaylistNextOffset(data.nextOffset);
+        } catch (err) {
+          if (err instanceof Error && err.message === 'AUTH_EXPIRED') {
+            handleNativeAuthExpired();
+          } else {
+            showFeedback('Could not load playlist tracks');
+          }
+        } finally {
+          setPlaylistTracksLoading(false);
+          setPlaylistTracksLoadingMore(false);
+        }
+        return;
+      }
+
+      if (!sessionToken) {
+        const previewList = PREVIEW_PLAYLIST_TRACKS[playlistId] || PREVIEW_TRACKS;
+        setPlaylistTracks(previewList);
+        setPlaylistTotal(previewList.length);
+        playlistNextOffsetRef.current = null;
+        setPlaylistNextOffset(null);
+        return;
+      }
+
+      if (append) setPlaylistTracksLoadingMore(true);
+      else setPlaylistTracksLoading(true);
+      try {
+        const res = await fetch(
+          `/api/spotify/playlists/${encodeURIComponent(playlistId)}/tracks?limit=25&offset=${offset}`,
+          { headers: authHeaders() }
+        );
+        if (!res.ok) {
+          showFeedback('Could not load playlist tracks');
+          return;
+        }
+        const data = (await res.json()) as {
+          tracks: TrackItem[];
+          total: number;
+          nextOffset: number | null;
+        };
+        if (activePlaylistIdRef.current !== playlistId) return;
+        setPlaylistTracks((prev) => {
+          if (!append) return data.tracks || [];
+          const seen = new Set(prev.map((t) => t.id));
+          const merged = [...prev];
+          for (const track of data.tracks || []) {
+            if (!seen.has(track.id)) {
+              seen.add(track.id);
+              merged.push(track);
+            }
+          }
+          return merged;
+        });
+        setPlaylistTotal(data.total ?? 0);
+        const nextOff = data.nextOffset ?? null;
+        playlistNextOffsetRef.current = nextOff;
+        setPlaylistNextOffset(nextOff);
+      } catch {
+        showFeedback('Network error loading playlist');
+      } finally {
+        setPlaylistTracksLoading(false);
+        setPlaylistTracksLoadingMore(false);
+      }
+    },
+    [authHeaders, handleNativeAuthExpired, isNativeApp, sessionToken, showFeedback]
+  );
+
   const searchTracks = useCallback(
     async (query: string) => {
       const trimmed = query.trim();
       if (!trimmed) {
         setSearchResults([]);
+        setSearchError(null);
         setSearchLoading(false);
         return;
       }
+
+      setSearchError(null);
 
       if (isNativeApp) {
         const tokens = nativeTokensRef.current;
@@ -522,8 +775,14 @@ export function useSpotifyController() {
             setNativeTokens(res.tokens);
           }
           setSearchResults(res.tracks);
-        } catch {
-          showFeedback('Spotify search failed');
+        } catch (err) {
+          if (err instanceof Error && err.message === 'AUTH_EXPIRED') {
+            handleNativeAuthExpired();
+          } else {
+            const msg = err instanceof Error ? err.message : 'Spotify search failed';
+            setSearchError(msg);
+            showFeedback(msg);
+          }
         } finally {
           setSearchLoading(false);
         }
@@ -549,22 +808,27 @@ export function useSpotifyController() {
           headers: authHeaders(),
         });
         if (!res.ok) {
-          showFeedback('Spotify search failed');
+          const errData = (await res.json().catch(() => ({}))) as { error?: string };
+          const msg = errData.error || 'Spotify search failed';
+          setSearchError(msg);
+          showFeedback(msg);
           return;
         }
         const data = (await res.json()) as { tracks: TrackItem[] };
         setSearchResults(data.tracks || []);
       } catch {
+        setSearchError('Network error searching Spotify');
         showFeedback('Network error searching Spotify');
       } finally {
         setSearchLoading(false);
       }
     },
-    [authHeaders, isNativeApp, sessionToken, showFeedback]
+    [authHeaders, handleNativeAuthExpired, isNativeApp, sessionToken, showFeedback]
   );
 
   const clearSearch = useCallback(() => {
     setSearchResults([]);
+    setSearchError(null);
     setSearchLoading(false);
   }, []);
 
@@ -605,13 +869,126 @@ export function useSpotifyController() {
     void refreshDevices();
     void refreshQueue();
     void fetchLikedTracks(false);
+    void refreshPlaylists();
 
     const interval = window.setInterval(() => {
       void fetchLiveState();
     }, 3500);
 
     return () => window.clearInterval(interval);
-  }, [fetchLikedTracks, fetchLiveState, isAuthenticated, refreshDevices, refreshQueue]);
+  }, [fetchLikedTracks, fetchLiveState, isAuthenticated, refreshDevices, refreshPlaylists, refreshQueue]);
+
+  // Subscribe to native Android PulseBluetooth plugin status + live Galaxy S25 media/volume updates
+  useEffect(() => {
+    if (!isNativeApp || !isBluetoothPluginAvailable()) return;
+
+    let active = true;
+    void btGetStatus().then((status) => {
+      if (!active) return;
+      setBtStatus(status);
+      prevBtConnectedRef.current = status.connected;
+    });
+
+    const statusHandle = btAddStatusListener((status) => {
+      if (!active) return;
+      const wasConnected = prevBtConnectedRef.current;
+      prevBtConnectedRef.current = status.connected;
+      setBtStatus(status);
+
+      if (status.connected) {
+        setVolumeError(null);
+        if (!wasConnected) {
+          showFeedback(`Bluetooth: ${status.deviceName || 'Phone'} connected`);
+          if (nativeTokensRef.current) {
+            void fetchLiveState();
+            void refreshDevices();
+            void refreshPlaylists();
+            void fetchLikedTracks(false);
+          }
+        }
+      } else if (wasConnected && !status.connected) {
+        setBtState(null);
+        showFeedback('Phone Bluetooth disconnected');
+      }
+    });
+
+    const stateHandle = btAddStateListener((incoming) => {
+      if (!active) return;
+      const trackKey = `${incoming.title || ''}|${incoming.artist || ''}`;
+      if (incoming.artworkBase64) {
+        btArtworkCacheRef.current = {
+          key: trackKey,
+          url: `data:image/jpeg;base64,${incoming.artworkBase64}`,
+        };
+      } else if (btArtworkCacheRef.current.key !== trackKey) {
+        btArtworkCacheRef.current = { key: trackKey, url: '' };
+      }
+
+      setVolumeError(null);
+      setBtState((prev) => {
+        const keepOptimisticVol = prev && Date.now() < volumeLockUntilRef.current;
+        return {
+          ...incoming,
+          volumePercent: keepOptimisticVol ? prev.volumePercent : incoming.volumePercent,
+        };
+      });
+    });
+
+    return () => {
+      active = false;
+      if (statusHandle) void statusHandle.then((h) => h.remove());
+      if (stateHandle) void stateHandle.then((h) => h.remove());
+    };
+  }, [fetchLikedTracks, fetchLiveState, isNativeApp, refreshDevices, refreshPlaylists, showFeedback]);
+
+  const refreshBtDevices = useCallback(async () => {
+    if (!isNativeApp || !isBluetoothPluginAvailable()) return;
+    setBtLoadingDevices(true);
+    try {
+      const [status, paired] = await Promise.all([btGetStatus(), btGetPairedDevices()]);
+      setBtStatus({ ...status, enabled: paired.enabled });
+      setBtPairedDevices(paired.devices);
+    } catch (err) {
+      showFeedback(err instanceof Error ? err.message : 'Could not read paired Bluetooth devices');
+    } finally {
+      setBtLoadingDevices(false);
+    }
+  }, [isNativeApp, showFeedback]);
+
+  const connectBtDevice = useCallback(
+    async (address?: string) => {
+      if (!isNativeApp || !isBluetoothPluginAvailable()) {
+        showFeedback('Bluetooth companion works in the Android Watch APK');
+        return;
+      }
+      setBtStatus((prev) => ({ ...prev, connecting: true, lastError: null }));
+      try {
+        const status = await btConnect(address);
+        setBtStatus(status);
+        setVolumeError(null);
+        showFeedback(`Connected to ${status.deviceName || 'Phone'}`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Open Pulse Companion on your phone first';
+        setBtStatus((prev) => ({ ...prev, connecting: false, lastError: msg }));
+        showFeedback(msg);
+      }
+    },
+    [isNativeApp, showFeedback]
+  );
+
+  const disconnectBt = useCallback(async () => {
+    if (!isNativeApp || !isBluetoothPluginAvailable()) return;
+    try {
+      const status = await btDisconnect();
+      setBtStatus(status);
+      setBtState(null);
+      showFeedback('Bluetooth disconnected');
+    } catch {
+      // Ignore disconnect error
+    }
+  }, [isNativeApp, showFeedback]);
+
+  const isBtConnected = btStatus.connected;
 
   // Lightweight 1-second local progress ticker (battery friendly for Android 8.0 / Wear OS)
   useEffect(() => {
@@ -623,6 +1000,18 @@ export function useSpotifyController() {
           return {
             ...prev,
             progressMs: Math.min(prev.track.durationMs, prev.progressMs + 1000),
+          };
+        });
+        return;
+      }
+
+      if (isBtConnected && btState) {
+        if (!btState.isPlaying || !btState.durationMs) return;
+        setBtState((prev) => {
+          if (!prev || !prev.isPlaying || !prev.durationMs) return prev;
+          return {
+            ...prev,
+            progressMs: Math.min(prev.durationMs, prev.progressMs + 1000),
           };
         });
         return;
@@ -652,16 +1041,124 @@ export function useSpotifyController() {
     }, 1000);
 
     return () => window.clearInterval(timer);
-  }, [isAuthenticated, likedPreviewIds, liveState, previewTrackIndex]);
+  }, [btState, isAuthenticated, isBtConnected, likedPreviewIds, liveState, previewTrackIndex]);
 
   const isLiveMode = isAuthenticated && authStatus.authenticated;
-  const playback: PlaybackState = isLiveMode && liveState ? liveState : previewState;
-  const devices: PlaybackDevice[] = isLiveMode ? liveDevices : previewDevices;
+
+  const activeLiveDevice =
+    liveState?.device ||
+    liveDevices.find((d) => d.isActive) ||
+    liveDevices.find((d) => d.type.toLowerCase() === 'smartphone') ||
+    liveDevices[0] ||
+    null;
+
+  // Route volume over Bluetooth whenever paired to Galaxy S25 Companion and controlling a phone or blocked device
+  const useBluetoothForVolume =
+    isBtConnected &&
+    (!isLiveMode ||
+      !activeLiveDevice ||
+      activeLiveDevice.type.toLowerCase() === 'smartphone' ||
+      activeLiveDevice.supportsVolume === false);
+
+  const btFallbackPlayback: PlaybackState | null = isBtConnected
+    ? {
+        isPlaying: btState?.isPlaying ?? false,
+        progressMs: btState?.progressMs ?? 0,
+        shuffle: false,
+        repeat: 'off',
+        volumePercent: btState?.volumePercent ?? previewState.volumePercent,
+        isLiked: false,
+        device: {
+          id: 'bluetooth-phone',
+          name: btState?.deviceName || btStatus.deviceName || 'Phone (Bluetooth)',
+          type: 'Smartphone',
+          isActive: true,
+          volumePercent: btState?.volumePercent ?? previewState.volumePercent,
+          supportsVolume: true,
+        },
+        track: {
+          id: `bt-${btState?.title || 'ready'}`,
+          uri: '',
+          title:
+            btState?.hasMediaSession && btState.title
+              ? btState.title
+              : `Connected to ${btState?.deviceName || btStatus.deviceName || 'Phone'}`,
+          artist:
+            btState?.hasMediaSession && btState.artist
+              ? btState.artist
+              : 'Play music on phone or tap Play',
+          album: btState?.album || '',
+          durationMs: btState?.durationMs || 0,
+          artworkUrl: btArtworkCacheRef.current.url || '',
+        },
+      }
+    : null;
+
+  const btCachedArtForLive =
+    isBtConnected &&
+    liveState &&
+    btArtworkCacheRef.current.url &&
+    btState?.title &&
+    btState.title.toLowerCase() === liveState.track.title.toLowerCase()
+      ? btArtworkCacheRef.current.url
+      : '';
+
+  const watchIsOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+  const mergedLivePlayback: PlaybackState | null =
+    isLiveMode && liveState
+      ? {
+          ...liveState,
+          volumePercent:
+            useBluetoothForVolume && btState ? btState.volumePercent : liveState.volumePercent,
+          track:
+            btCachedArtForLive && (watchIsOfflineNow || !liveState.track.artworkUrl)
+              ? { ...liveState.track, artworkUrl: btCachedArtForLive }
+              : liveState.track,
+          device:
+            useBluetoothForVolume && btState
+              ? liveState.device
+                ? {
+                    ...liveState.device,
+                    volumePercent: btState.volumePercent,
+                    supportsVolume: true,
+                  }
+                : {
+                    id: 'bluetooth-phone',
+                    name: btState.deviceName || btStatus.deviceName || 'Phone (Bluetooth)',
+                    type: 'Smartphone',
+                    isActive: true,
+                    volumePercent: btState.volumePercent,
+                    supportsVolume: true,
+                  }
+              : liveState.device,
+        }
+      : null;
+
+  const playback: PlaybackState =
+    mergedLivePlayback || btFallbackPlayback || previewState;
+
+  const connectionMode: ConnectionMode =
+    isBtConnected && isLiveMode
+      ? 'hybrid'
+      : isBtConnected
+        ? 'bluetooth'
+        : isLiveMode
+          ? 'spotify'
+          : 'preview';
+
+  const devices: PlaybackDevice[] = isLiveMode
+    ? liveDevices
+    : isBtConnected && btFallbackPlayback?.device
+      ? [btFallbackPlayback.device]
+      : previewDevices;
   const queue: TrackItem[] = isLiveMode && liveQueue.length > 0 ? liveQueue : PREVIEW_TRACKS;
   const previewLikedList = PREVIEW_TRACKS.filter((t) => Boolean(likedPreviewIds[t.id]));
   const likedTracks: TrackItem[] = isLiveMode ? liveLikedTracks : previewLikedList;
   const likedTotal = isLiveMode ? liveLikedTotal : previewLikedList.length;
   const likedHasMore = isLiveMode && liveLikedNextOffset !== null;
+  const playlists: PlaylistSummary[] = isLiveMode ? livePlaylists : PREVIEW_PLAYLISTS;
+  const playlistHasMore = isLiveMode && playlistNextOffset !== null;
 
   const startClaimPolling = useCallback(
     (state: string, popup: Window | null) => {
@@ -826,7 +1323,15 @@ export function useSpotifyController() {
     setLiveLikedTotal(0);
     likedNextOffsetRef.current = null;
     setLiveLikedNextOffset(null);
+    setLivePlaylists([]);
+    setPlaylistsNeedsReconnect(false);
+    setPlaylistTracks([]);
+    setPlaylistTotal(0);
+    playlistNextOffsetRef.current = null;
+    setPlaylistNextOffset(null);
     setSearchResults([]);
+    setSearchError(null);
+    setVolumeError(null);
     setNoActiveDevice(false);
     setAwaitingCallbackPaste(false);
     setAuthStatus((prev) => ({ ...prev, authenticated: false, displayName: null }));
@@ -895,7 +1400,19 @@ export function useSpotifyController() {
     [fetchLiveState, handleNativeAuthExpired, showFeedback]
   );
 
+  const isCompletelyOfflineBt =
+    isBtConnected &&
+    ((typeof navigator !== 'undefined' && navigator.onLine === false && btState?.hasInternet === false) ||
+      !isLiveMode ||
+      !liveState);
+
   const togglePlay = useCallback(() => {
+    if (isCompletelyOfflineBt) {
+      setBtState((prev) => (prev ? { ...prev, isPlaying: !prev.isPlaying } : prev));
+      setLiveState((prev) => (prev ? { ...prev, isPlaying: !prev.isPlaying } : prev));
+      void btSendCommand({ type: 'toggle' });
+      return;
+    }
     if (isLiveMode) {
       const nextPlaying = !(liveState?.isPlaying ?? false);
       setLiveState((prev) => (prev ? { ...prev, isPlaying: nextPlaying } : prev));
@@ -911,12 +1428,20 @@ export function useSpotifyController() {
                 }
                 window.setTimeout(() => void fetchLiveState(), 350);
               })
-              .catch((err) =>
-                showFeedback(err instanceof Error ? err.message : 'Open Spotify on your phone')
-              );
+              .catch((err) => {
+                if (isBtConnected) {
+                  void btSendCommand({ type: 'play' });
+                } else {
+                  showFeedback(err instanceof Error ? err.message : 'Open Spotify on your phone');
+                }
+              });
           }
         } else {
-          void sendNativeCommand('/me/player/pause', 'PUT');
+          void sendNativeCommand('/me/player/pause', 'PUT').then((ok) => {
+            if (!ok && isBtConnected) {
+              void btSendCommand({ type: 'pause' });
+            }
+          });
         }
       } else {
         void sendWebCommand(nextPlaying ? '/api/spotify/play' : '/api/spotify/pause', 'PUT');
@@ -924,12 +1449,30 @@ export function useSpotifyController() {
       return;
     }
     setPreviewState((prev) => ({ ...prev, isPlaying: !prev.isPlaying }));
-  }, [fetchLiveState, isLiveMode, isNativeApp, liveState?.isPlaying, sendNativeCommand, sendWebCommand, showFeedback]);
+  }, [
+    fetchLiveState,
+    isBtConnected,
+    isCompletelyOfflineBt,
+    isLiveMode,
+    isNativeApp,
+    liveState?.isPlaying,
+    sendNativeCommand,
+    sendWebCommand,
+    showFeedback,
+  ]);
 
   const nextTrack = useCallback(() => {
+    if (isCompletelyOfflineBt) {
+      void btSendCommand({ type: 'next' });
+      return;
+    }
     if (isLiveMode) {
       if (isNativeApp) {
-        void sendNativeCommand('/me/player/next', 'POST');
+        void sendNativeCommand('/me/player/next', 'POST').then((ok) => {
+          if (!ok && isBtConnected) {
+            void btSendCommand({ type: 'next' });
+          }
+        });
       } else {
         void sendWebCommand('/api/spotify/next', 'POST');
       }
@@ -948,12 +1491,30 @@ export function useSpotifyController() {
       isPlaying: true,
       isLiked: Boolean(likedPreviewIds[next.id]),
     }));
-  }, [isLiveMode, isNativeApp, likedPreviewIds, previewState.shuffle, previewTrackIndex, sendNativeCommand, sendWebCommand]);
+  }, [
+    isBtConnected,
+    isCompletelyOfflineBt,
+    isLiveMode,
+    isNativeApp,
+    likedPreviewIds,
+    previewState.shuffle,
+    previewTrackIndex,
+    sendNativeCommand,
+    sendWebCommand,
+  ]);
 
   const previousTrack = useCallback(() => {
+    if (isCompletelyOfflineBt) {
+      void btSendCommand({ type: 'previous' });
+      return;
+    }
     if (isLiveMode) {
       if (isNativeApp) {
-        void sendNativeCommand('/me/player/previous', 'POST');
+        void sendNativeCommand('/me/player/previous', 'POST').then((ok) => {
+          if (!ok && isBtConnected) {
+            void btSendCommand({ type: 'previous' });
+          }
+        });
       } else {
         void sendWebCommand('/api/spotify/previous', 'POST');
       }
@@ -973,15 +1534,34 @@ export function useSpotifyController() {
       isPlaying: true,
       isLiked: Boolean(likedPreviewIds[prevTrack.id]),
     }));
-  }, [isLiveMode, isNativeApp, likedPreviewIds, previewState.progressMs, previewTrackIndex, sendNativeCommand, sendWebCommand]);
+  }, [
+    isBtConnected,
+    isCompletelyOfflineBt,
+    isLiveMode,
+    isNativeApp,
+    likedPreviewIds,
+    previewState.progressMs,
+    previewTrackIndex,
+    sendNativeCommand,
+    sendWebCommand,
+  ]);
 
   const seekTo = useCallback(
     (positionMs: number) => {
       const clamped = Math.max(0, Math.min(playback.track.durationMs, Math.round(positionMs)));
+      if (isCompletelyOfflineBt) {
+        setBtState((prev) => (prev ? { ...prev, progressMs: clamped } : prev));
+        void btSendCommand({ type: 'seek', positionMs: clamped });
+        return;
+      }
       if (isLiveMode) {
         setLiveState((prev) => (prev ? { ...prev, progressMs: clamped } : prev));
         if (isNativeApp) {
-          void sendNativeCommand(`/me/player/seek?position_ms=${clamped}`, 'PUT');
+          void sendNativeCommand(`/me/player/seek?position_ms=${clamped}`, 'PUT').then((ok) => {
+            if (!ok && isBtConnected) {
+              void btSendCommand({ type: 'seek', positionMs: clamped });
+            }
+          });
         } else {
           void sendWebCommand('/api/spotify/seek', 'PUT', { positionMs: clamped });
         }
@@ -989,19 +1569,105 @@ export function useSpotifyController() {
       }
       setPreviewState((prev) => ({ ...prev, progressMs: clamped }));
     },
-    [isLiveMode, isNativeApp, playback.track.durationMs, sendNativeCommand, sendWebCommand]
+    [
+      isBtConnected,
+      isCompletelyOfflineBt,
+      isLiveMode,
+      isNativeApp,
+      playback.track.durationMs,
+      sendNativeCommand,
+      sendWebCommand,
+    ]
   );
 
   const setVolume = useCallback(
     (volumePercent: number) => {
       const clamped = Math.max(0, Math.min(100, Math.round(volumePercent)));
-      if (isLiveMode) {
+
+      // Bluetooth Hybrid Volume: directly controls Galaxy S25 AudioManager (100% offline & never blocked!)
+      if (useBluetoothForVolume) {
+        volumeLockUntilRef.current = Date.now() + 1800;
+        setVolumeError(null);
+        setBtState((prev) => (prev ? { ...prev, volumePercent: clamped } : prev));
         setLiveState((prev) => (prev ? { ...prev, volumePercent: clamped } : prev));
-        if (isNativeApp) {
-          void sendNativeCommand(`/me/player/volume?volume_percent=${clamped}`, 'PUT');
-        } else {
-          void sendWebCommand('/api/spotify/volume', 'PUT', { volumePercent: clamped });
+        setPreviewState((prev) => ({ ...prev, volumePercent: clamped }));
+        if (volumeDebounceRef.current) {
+          window.clearTimeout(volumeDebounceRef.current);
         }
+        volumeDebounceRef.current = window.setTimeout(() => {
+          volumeDebounceRef.current = null;
+          void btSendCommand({ type: 'set_volume', percent: clamped });
+        }, 60);
+        return;
+      }
+
+      if (isLiveMode) {
+        volumeLockUntilRef.current = Date.now() + 2500;
+        setVolumeError(null);
+        setLiveState((prev) => (prev ? { ...prev, volumePercent: clamped } : prev));
+        setPreviewState((prev) => ({ ...prev, volumePercent: clamped }));
+
+        if (volumeDebounceRef.current) {
+          window.clearTimeout(volumeDebounceRef.current);
+        }
+
+        const preferredDevice =
+          liveState?.device?.id && liveState.device.id !== 'active'
+            ? liveState.device
+            : liveDevices.find((d) => d.isActive) ||
+              liveDevices.find((d) => d.supportsVolume !== false) ||
+              liveDevices[0];
+
+        volumeDebounceRef.current = window.setTimeout(() => {
+          volumeDebounceRef.current = null;
+          if (isNativeApp) {
+            const tokens = nativeTokensRef.current;
+            if (!tokens) return;
+            void nativeSetVolume(tokens, clamped, preferredDevice?.id)
+              .then((res) => {
+                if (res.tokens !== tokens) {
+                  nativeTokensRef.current = res.tokens;
+                  setNativeTokens(res.tokens);
+                }
+                setVolumeError(null);
+              })
+              .catch((err) => {
+                if (err instanceof Error && err.message === 'AUTH_EXPIRED') {
+                  handleNativeAuthExpired();
+                  return;
+                }
+                // Automatic Bluetooth fallback if Spotify rejects remote volume on phone
+                if (isBtConnected) {
+                  setVolumeError(null);
+                  void btSendCommand({ type: 'set_volume', percent: clamped });
+                  return;
+                }
+                const msg = err instanceof Error ? err.message : 'Volume control failed';
+                setVolumeError(msg);
+                showFeedback(msg);
+              });
+          } else {
+            void fetch('/api/spotify/volume', {
+              method: 'PUT',
+              headers: authHeaders(),
+              body: JSON.stringify({ volumePercent: clamped, deviceId: preferredDevice?.id }),
+            })
+              .then(async (res) => {
+                if (!res.ok) {
+                  const err = (await res.json().catch(() => ({}))) as { error?: string };
+                  const msg = err.error || 'Volume control failed';
+                  setVolumeError(msg);
+                  showFeedback(msg);
+                } else {
+                  setVolumeError(null);
+                }
+              })
+              .catch(() => {
+                setVolumeError('Network error setting volume');
+                showFeedback('Network error setting volume');
+              });
+          }
+        }, 140);
         return;
       }
       setPreviewState((prev) => ({ ...prev, volumePercent: clamped }));
@@ -1009,7 +1675,17 @@ export function useSpotifyController() {
         prev.map((d) => (d.isActive ? { ...d, volumePercent: clamped } : d))
       );
     },
-    [isLiveMode, isNativeApp, sendNativeCommand, sendWebCommand]
+    [
+      authHeaders,
+      handleNativeAuthExpired,
+      isBtConnected,
+      isLiveMode,
+      isNativeApp,
+      liveDevices,
+      liveState?.device,
+      showFeedback,
+      useBluetoothForVolume,
+    ]
   );
 
   const adjustVolume = useCallback(
@@ -1070,10 +1746,10 @@ export function useSpotifyController() {
   }, [isLiveMode, isNativeApp, playback.repeat, sendNativeCommand, sendWebCommand]);
 
   const selectTrack = useCallback(
-    async (track: TrackItem, upcomingTracks?: TrackItem[]) => {
+    async (track: TrackItem, upcomingTracks?: TrackItem[], contextUri?: string) => {
       if (isLiveMode) {
         const uris = [track.uri];
-        if (upcomingTracks && upcomingTracks.length > 0) {
+        if (!contextUri && upcomingTracks && upcomingTracks.length > 0) {
           for (const next of upcomingTracks) {
             if (next.uri !== track.uri && uris.length < 25) {
               uris.push(next.uri);
@@ -1090,7 +1766,13 @@ export function useSpotifyController() {
           const tokens = nativeTokensRef.current;
           if (!tokens) return;
           try {
-            const res = await nativePlayTracks(tokens, uris, preferredDevice?.id);
+            const res = await nativePlayTracks(
+              tokens,
+              contextUri ? undefined : uris,
+              preferredDevice?.id,
+              contextUri,
+              contextUri ? track.uri : undefined
+            );
             if (res.tokens !== tokens) {
               nativeTokensRef.current = res.tokens;
               setNativeTokens(res.tokens);
@@ -1110,10 +1792,11 @@ export function useSpotifyController() {
           const res = await fetch('/api/spotify/play', {
             method: 'PUT',
             headers: authHeaders(),
-            body: JSON.stringify({
-              uris,
-              deviceId: preferredDevice?.id,
-            }),
+            body: JSON.stringify(
+              contextUri
+                ? { contextUri, offsetUri: track.uri, deviceId: preferredDevice?.id }
+                : { uris, deviceId: preferredDevice?.id }
+            ),
           });
           const data = (await res.json().catch(() => ({}))) as {
             ok?: boolean;
@@ -1190,11 +1873,29 @@ export function useSpotifyController() {
     likedLoading,
     likedLoadingMore,
     likedHasMore,
+    playlists,
+    playlistsLoading,
+    playlistsNeedsReconnect,
+    playlistTracks,
+    playlistTotal,
+    playlistTracksLoading,
+    playlistTracksLoadingMore,
+    playlistHasMore,
     searchResults,
     searchLoading,
+    searchError,
+    volumeError,
+    btStatus,
+    btPairedDevices,
+    btLoadingDevices,
+    connectionMode,
+    useBluetoothForVolume,
     connectSpotify,
     completeManualExchange,
     disconnectSpotify,
+    refreshBtDevices,
+    connectBtDevice,
+    disconnectBt,
     togglePlay,
     nextTrack,
     previousTrack,
@@ -1210,6 +1911,9 @@ export function useSpotifyController() {
     refreshQueue,
     refreshLikedTracks: () => fetchLikedTracks(false),
     loadMoreLikedTracks: () => fetchLikedTracks(true),
+    refreshPlaylists,
+    openPlaylist: (playlistId: string) => fetchPlaylistTracks(playlistId, false),
+    loadMorePlaylistTracks: (playlistId: string) => fetchPlaylistTracks(playlistId, true),
     searchTracks,
     clearSearch,
   };

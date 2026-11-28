@@ -18,6 +18,8 @@ const SPOTIFY_SCOPES = [
   'user-read-currently-playing',
   'user-library-read',
   'user-library-modify',
+  'playlist-read-private',
+  'playlist-read-collaborative',
   'user-read-private',
 ].join(' ');
 
@@ -624,6 +626,7 @@ async function startServer(): Promise<void> {
                     type: data.device.type,
                     isActive: Boolean(data.device.is_active),
                     volumePercent: data.device.volume_percent ?? 65,
+                    supportsVolume: (data.device as { supports_volume?: boolean }).supports_volume !== false,
                   }
                 : null,
               track: {
@@ -658,6 +661,7 @@ async function startServer(): Promise<void> {
           type: string;
           is_active: boolean;
           volume_percent: number | null;
+          supports_volume?: boolean;
         }>;
       };
       res.json({
@@ -669,6 +673,7 @@ async function startServer(): Promise<void> {
             type: d.type,
             isActive: Boolean(d.is_active),
             volumePercent: d.volume_percent ?? 65,
+            supportsVolume: d.supports_volume !== false,
           })),
       });
     } catch {
@@ -769,7 +774,111 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Search Spotify tracks
+  // User's Playlists
+  app.get('/api/spotify/playlists', requireAuth, async (req: AuthedRequest, res: Response) => {
+    try {
+      const plRes = await spotifyFetch(req.spotifySession!, '/me/playlists?limit=20');
+      if (plRes.status === 403) {
+        res.status(403).json({ error: 'Reconnect Spotify to grant playlist access', needsReconnect: true });
+        return;
+      }
+      if (!plRes.ok) {
+        res.status(plRes.status).json({ error: 'Failed to load playlists from Spotify' });
+        return;
+      }
+      const data = (await plRes.json()) as {
+        items?: Array<{
+          id: string;
+          uri: string;
+          name: string;
+          images?: Array<{ url: string }>;
+          tracks?: { total?: number };
+          items?: { total?: number };
+          owner?: { display_name?: string };
+        } | null>;
+      };
+      const playlists = (data.items || [])
+        .filter((pl): pl is NonNullable<typeof pl> => Boolean(pl && pl.id && pl.uri))
+        .map((pl) => ({
+          id: pl.id,
+          uri: pl.uri,
+          name: pl.name || 'Untitled Playlist',
+          trackCount: pl.items?.total ?? pl.tracks?.total ?? 0,
+          artworkUrl: pl.images?.[pl.images.length - 1]?.url || pl.images?.[0]?.url || '',
+          ownerName: pl.owner?.display_name || undefined,
+        }));
+      res.json({ playlists });
+    } catch {
+      res.status(502).json({ error: 'Unable to reach Spotify API for playlists' });
+    }
+  });
+
+  // Tracks inside a specific Playlist (Spotify 2026 /items endpoint with /tracks fallback)
+  app.get('/api/spotify/playlists/:playlistId/tracks', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const playlistId = typeof req.params.playlistId === 'string' ? req.params.playlistId : '';
+    if (!/^[A-Za-z0-9]{1,64}$/.test(playlistId)) {
+      res.status(400).json({ error: 'Invalid playlist ID' });
+      return;
+    }
+    const rawLimit = Number(req.query.limit ?? 25);
+    const rawOffset = Number(req.query.offset ?? 0);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.round(rawLimit))) : 25;
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.min(10000, Math.round(rawOffset))) : 0;
+
+    try {
+      let plRes = await spotifyFetch(
+        req.spotifySession!,
+        `/playlists/${encodeURIComponent(playlistId)}/items?limit=${limit}&offset=${offset}`
+      );
+      if (plRes.status === 404) {
+        plRes = await spotifyFetch(
+          req.spotifySession!,
+          `/playlists/${encodeURIComponent(playlistId)}/tracks?limit=${limit}&offset=${offset}`
+        );
+      }
+      if (!plRes.ok) {
+        res.status(plRes.status).json({ error: 'Failed to load playlist tracks' });
+        return;
+      }
+      type RawTrack = {
+        id: string;
+        uri: string;
+        name: string;
+        duration_ms: number;
+        artists?: Array<{ name: string }>;
+        album?: { name: string; images?: Array<{ url: string }> };
+      };
+      const data = (await plRes.json()) as {
+        total?: number;
+        next?: string | null;
+        items?: Array<{ item?: RawTrack | null; track?: RawTrack | null } | null>;
+      };
+      const tracks = (data.items || [])
+        .map((entry) => entry?.item || entry?.track || null)
+        .filter((item): item is RawTrack => Boolean(item && item.id && item.uri && item.uri.startsWith('spotify:track:')))
+        .map((item) => ({
+          id: item.id,
+          uri: item.uri,
+          title: item.name,
+          artist: item.artists?.map((a) => a.name).join(', ') || 'Unknown Artist',
+          album: item.album?.name || '',
+          durationMs: item.duration_ms || 0,
+          artworkUrl:
+            item.album?.images?.[item.album.images.length - 1]?.url ||
+            item.album?.images?.[0]?.url ||
+            '',
+        }));
+      res.json({
+        tracks,
+        total: data.total ?? tracks.length,
+        nextOffset: data.next ? offset + limit : null,
+      });
+    } catch {
+      res.status(502).json({ error: 'Unable to reach Spotify API for playlist tracks' });
+    }
+  });
+
+  // Search Spotify tracks (Spotify 2026 Web API caps limit at 10 in Development Mode)
   app.get('/api/spotify/search', requireAuth, async (req: AuthedRequest, res: Response) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 120) : '';
     if (!q) {
@@ -780,7 +889,7 @@ async function startServer(): Promise<void> {
     try {
       const searchRes = await spotifyFetch(
         req.spotifySession!,
-        `/search?q=${encodeURIComponent(q)}&type=track&limit=15`
+        `/search?q=${encodeURIComponent(q)}&type=track&limit=10`
       );
       if (!searchRes.ok) {
         res.status(searchRes.status).json({ error: 'Spotify search failed' });
@@ -796,12 +905,12 @@ async function startServer(): Promise<void> {
             duration_ms: number;
             artists?: Array<{ name: string }>;
             album?: { name: string; images?: Array<{ url: string }> };
-          }>;
+          } | null>;
         };
       };
 
       const tracks = (data.tracks?.items || [])
-        .filter((item) => Boolean(item && item.id && item.uri))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item && item.id && item.uri))
         .map((item) => ({
           id: item.id,
           uri: item.uri,
@@ -821,21 +930,39 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Play / resume or play specific track URI(s) remotely (auto-targets phone/active device if idle)
+  // Play / resume or play specific track URI(s) or playlist context remotely
   app.put('/api/spotify/play', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
       const session = req.spotifySession!;
       const singleUri = typeof req.body?.uri === 'string' ? req.body.uri : undefined;
       const rawUris = Array.isArray(req.body?.uris) ? req.body.uris : undefined;
+      const contextUri = typeof req.body?.contextUri === 'string' ? req.body.contextUri : undefined;
+      const offsetUri = typeof req.body?.offsetUri === 'string' ? req.body.offsetUri : undefined;
       const requestedDeviceId =
         typeof req.body?.deviceId === 'string' && req.body.deviceId.trim()
           ? req.body.deviceId.trim()
           : undefined;
 
       const trackUriRegex = /^spotify:track:[A-Za-z0-9]{1,64}$/;
+      const playlistUriRegex = /^spotify:playlist:[A-Za-z0-9]{1,64}$/;
       let validatedUris: string[] | undefined;
+      let validatedContextUri: string | undefined;
+      let validatedOffsetUri: string | undefined;
 
-      if (rawUris) {
+      if (contextUri) {
+        if (!playlistUriRegex.test(contextUri)) {
+          res.status(400).json({ error: 'Invalid playlist URI' });
+          return;
+        }
+        validatedContextUri = contextUri;
+        if (offsetUri) {
+          if (!trackUriRegex.test(offsetUri)) {
+            res.status(400).json({ error: 'Invalid offset track URI' });
+            return;
+          }
+          validatedOffsetUri = offsetUri;
+        }
+      } else if (rawUris) {
         if (rawUris.length === 0 || rawUris.length > 30) {
           res.status(400).json({ error: 'Invalid track list length' });
           return;
@@ -858,7 +985,16 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const payload = validatedUris ? JSON.stringify({ uris: validatedUris }) : undefined;
+      let payload: string | undefined;
+      if (validatedContextUri) {
+        payload = JSON.stringify(
+          validatedOffsetUri
+            ? { context_uri: validatedContextUri, offset: { uri: validatedOffsetUri } }
+            : { context_uri: validatedContextUri }
+        );
+      } else if (validatedUris) {
+        payload = JSON.stringify({ uris: validatedUris });
+      }
       const runPlay = (devId?: string) => {
         const qs = devId ? `?device_id=${encodeURIComponent(devId)}` : '';
         return spotifyFetch(session, `/me/player/play${qs}`, {
@@ -975,21 +1111,64 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Volume
+  // Volume (with optional deviceId + automatic device discovery on 404)
   app.put('/api/spotify/volume', requireAuth, async (req: AuthedRequest, res: Response) => {
     const volumePercent = Number(req.body?.volumePercent);
     if (!Number.isFinite(volumePercent) || volumePercent < 0 || volumePercent > 100) {
       res.status(400).json({ error: 'Volume must be 0–100' });
       return;
     }
+    const requestedDeviceId =
+      typeof req.body?.deviceId === 'string' && req.body.deviceId.trim()
+        ? req.body.deviceId.trim()
+        : undefined;
+    if (requestedDeviceId && !/^[A-Za-z0-9_-]{1,128}$/.test(requestedDeviceId)) {
+      res.status(400).json({ error: 'Invalid device ID' });
+      return;
+    }
+
     try {
-      const apiRes = await spotifyFetch(
-        req.spotifySession!,
-        `/me/player/volume?volume_percent=${Math.round(volumePercent)}`,
-        { method: 'PUT' }
-      );
+      const session = req.spotifySession!;
+      const rounded = Math.round(volumePercent);
+      const runVol = (devId?: string) =>
+        spotifyFetch(
+          session,
+          `/me/player/volume?volume_percent=${rounded}${devId ? `&device_id=${encodeURIComponent(devId)}` : ''}`,
+          { method: 'PUT' }
+        );
+
+      let apiRes = await runVol(requestedDeviceId);
+      if (apiRes.status === 404 && !requestedDeviceId) {
+        const devRes = await spotifyFetch(session, '/me/player/devices');
+        if (devRes.ok) {
+          const devData = (await devRes.json()) as {
+            devices?: Array<{ id: string | null; is_active: boolean; supports_volume?: boolean }>;
+          };
+          const available = (devData.devices || []).filter((d) => Boolean(d.id));
+          const preferred =
+            available.find((d) => d.is_active) ||
+            available.find((d) => d.supports_volume !== false) ||
+            available[0];
+          if (preferred?.id) {
+            apiRes = await runVol(preferred.id);
+          }
+        }
+      }
+
       if (!apiRes.ok && apiRes.status !== 204) {
-        res.status(apiRes.status).json({ error: 'Volume control not supported on this device' });
+        let reason = '';
+        try {
+          const errBody = (await apiRes.json()) as { error?: { reason?: string; message?: string } };
+          reason = errBody.error?.reason || errBody.error?.message || '';
+        } catch {
+          // Ignore non-JSON body
+        }
+        res.status(apiRes.status).json({
+          error:
+            reason === 'VOLUME_CONTROL_DISALLOW' || apiRes.status === 403
+              ? 'This device blocks remote Spotify volume'
+              : 'Volume control not supported on this device',
+        });
         return;
       }
       res.json({ ok: true });

@@ -2,7 +2,7 @@ import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
   appId: 'com.pulse466.spotify',
-  appName: 'Pulse 466',
+  appName: 'Spotty Watch',
   webDir: 'dist',
   backgroundColor: '#000000',
   server: {
