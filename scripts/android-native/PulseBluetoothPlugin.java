@@ -1,0 +1,476 @@
+package com.pulse466.spotify;
+
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothClass;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothSocket;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.util.Log;
+
+import com.getcapacitor.JSArray;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+@CapacitorPlugin(name = "PulseBluetooth")
+public class PulseBluetoothPlugin extends Plugin {
+    private static final String TAG = "PulseBluetooth";
+    private static final UUID SERVICE_UUID = UUID.fromString("7c5d3a10-4660-4b8e-9a12-8b9f12340466");
+    private static final String PREFS_NAME = "pulse466_bt_prefs";
+    private static final String KEY_LAST_ADDRESS = "last_device_address";
+    private static final String KEY_LAST_NAME = "last_device_name";
+    private static final String KEY_AUTO_CONNECT = "auto_connect";
+
+    private final ExecutorService ioExecutor = Executors.newCachedThreadPool();
+    private final Object writeLock = new Object();
+    private final ConcurrentHashMap<String, CompletableFuture<JSObject>> pendingProxyCalls = new ConcurrentHashMap<>();
+    private final AtomicInteger proxyCounter = new AtomicInteger(1);
+
+    private volatile BluetoothSocket activeSocket = null;
+    private volatile OutputStream activeOutput = null;
+    private volatile boolean isConnected = false;
+    private volatile boolean isConnecting = false;
+    private volatile boolean manualDisconnect = false;
+    private volatile String connectedName = null;
+    private volatile String connectedAddress = null;
+    private volatile String lastError = null;
+    private volatile int connectGeneration = 0;
+
+    @Override
+    public void load() {
+        super.load();
+        SharedPreferences prefs = getPrefs();
+        boolean autoConnect = prefs.getBoolean(KEY_AUTO_CONNECT, false);
+        String savedAddress = prefs.getString(KEY_LAST_ADDRESS, null);
+        if (autoConnect && savedAddress != null && !savedAddress.isEmpty()) {
+            connectInternal(savedAddress, null, true);
+        }
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        manualDisconnect = true;
+        closeSocketQuietly();
+        failAllPendingProxies("Bluetooth disconnected");
+        ioExecutor.shutdownNow();
+        super.handleOnDestroy();
+    }
+
+    private SharedPreferences getPrefs() {
+        return getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    private JSObject buildStatusObject() {
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        JSObject obj = new JSObject();
+        obj.put("available", adapter != null);
+        boolean enabled = false;
+        try {
+            enabled = adapter != null && adapter.isEnabled();
+        } catch (SecurityException ignored) {
+            enabled = false;
+        }
+        obj.put("enabled", enabled);
+        obj.put("connected", isConnected);
+        obj.put("connecting", isConnecting);
+        obj.put("deviceName", connectedName != null ? connectedName : JSONObject.NULL);
+        obj.put("deviceAddress", connectedAddress != null ? connectedAddress : JSONObject.NULL);
+        obj.put("lastError", lastError != null ? lastError : JSONObject.NULL);
+        return obj;
+    }
+
+    private void emitStatus() {
+        notifyListeners("btStatus", buildStatusObject(), true);
+    }
+
+    @PluginMethod
+    public void getStatus(PluginCall call) {
+        call.resolve(buildStatusObject());
+    }
+
+    @PluginMethod
+    public void getPairedDevices(PluginCall call) {
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        JSObject result = new JSObject();
+        JSArray list = new JSArray();
+
+        if (adapter == null) {
+            result.put("devices", list);
+            result.put("enabled", false);
+            call.resolve(result);
+            return;
+        }
+
+        try {
+            result.put("enabled", adapter.isEnabled());
+            Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+            if (bonded != null) {
+                for (BluetoothDevice device : bonded) {
+                    JSObject item = new JSObject();
+                    String name = device.getName();
+                    item.put("name", (name != null && !name.trim().isEmpty()) ? name : device.getAddress());
+                    item.put("address", device.getAddress());
+                    boolean isPhone = false;
+                    BluetoothClass btClass = device.getBluetoothClass();
+                    if (btClass != null) {
+                        isPhone = btClass.getMajorDeviceClass() == BluetoothClass.Device.Major.PHONE;
+                    }
+                    item.put("isPhone", isPhone);
+                    list.put(item);
+                }
+            }
+            result.put("devices", list);
+            call.resolve(result);
+        } catch (SecurityException ex) {
+            call.reject("Bluetooth permission denied: " + ex.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void connect(PluginCall call) {
+        String address = call.getString("address");
+        if (address == null || address.trim().isEmpty()) {
+            address = getPrefs().getString(KEY_LAST_ADDRESS, null);
+        }
+        if (address == null || address.trim().isEmpty()) {
+            call.reject("Select your paired phone first");
+            return;
+        }
+        manualDisconnect = false;
+        connectInternal(address.trim(), call, false);
+    }
+
+    @PluginMethod
+    public void disconnect(PluginCall call) {
+        manualDisconnect = true;
+        connectGeneration++;
+        getPrefs().edit().putBoolean(KEY_AUTO_CONNECT, false).apply();
+        closeSocketQuietly();
+        isConnected = false;
+        isConnecting = false;
+        lastError = null;
+        failAllPendingProxies("Bluetooth disconnected");
+        emitStatus();
+        call.resolve(buildStatusObject());
+    }
+
+    @PluginMethod
+    public void sendCommand(PluginCall call) {
+        String type = call.getString("type");
+        if (type == null || type.trim().isEmpty()) {
+            call.reject("Missing command type");
+            return;
+        }
+        if (!isConnected || activeOutput == null) {
+            call.reject("Phone Bluetooth not connected");
+            return;
+        }
+
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("type", type);
+            if (call.hasOption("percent")) {
+                payload.put("percent", call.getInt("percent", 50));
+            }
+            if (call.hasOption("delta")) {
+                payload.put("delta", call.getInt("delta", 0));
+            }
+            if (call.hasOption("positionMs")) {
+                payload.put("positionMs", call.getInt("positionMs", 0));
+            }
+            writeJsonLine(payload);
+            JSObject ok = new JSObject();
+            ok.put("ok", true);
+            call.resolve(ok);
+        } catch (Exception ex) {
+            call.reject("Failed to send Bluetooth command: " + ex.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void proxyHttp(PluginCall call) {
+        String url = call.getString("url");
+        String method = call.getString("method", "GET");
+        JSObject headersObj = call.getObject("headers", new JSObject());
+        String body = call.getString("body", null);
+
+        if (url == null || (!url.startsWith("https://api.spotify.com/v1/") && !url.startsWith("https://accounts.spotify.com/api/token"))) {
+            call.reject("URL blocked by Spotify Bluetooth bridge");
+            return;
+        }
+        if (!isConnected || activeOutput == null) {
+            call.reject("Phone Bluetooth not connected");
+            return;
+        }
+
+        final String reqId = "req-" + proxyCounter.getAndIncrement() + "-" + System.currentTimeMillis();
+        final CompletableFuture<JSObject> future = new CompletableFuture<>();
+        pendingProxyCalls.put(reqId, future);
+
+        ioExecutor.execute(() -> {
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("type", "http_proxy");
+                payload.put("id", reqId);
+                payload.put("url", url);
+                payload.put("method", method != null ? method : "GET");
+                JSONObject headersJson = new JSONObject();
+                if (headersObj != null) {
+                    Iterator<String> keys = headersObj.keys();
+                    while (keys.hasNext()) {
+                        String k = keys.next();
+                        Object v = headersObj.opt(k);
+                        if (v != null) {
+                            headersJson.put(k, String.valueOf(v));
+                        }
+                    }
+                }
+                payload.put("headers", headersJson);
+                if (body != null) {
+                    payload.put("body", body);
+                }
+                writeJsonLine(payload);
+
+                JSObject response = future.get(15, TimeUnit.SECONDS);
+                call.resolve(response);
+            } catch (Exception ex) {
+                pendingProxyCalls.remove(reqId);
+                call.reject("Bluetooth Spotify bridge failed: " + ex.getMessage());
+            }
+        });
+    }
+
+    private void connectInternal(final String address, final PluginCall call, final boolean silentAuto) {
+        final int myGen = ++connectGeneration;
+        ioExecutor.execute(() -> {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter == null) {
+                lastError = "Bluetooth not available on this watch";
+                isConnecting = false;
+                emitStatus();
+                if (call != null) call.reject(lastError);
+                return;
+            }
+
+            try {
+                if (!adapter.isEnabled()) {
+                    lastError = "Turn on Bluetooth on your watch";
+                    isConnecting = false;
+                    emitStatus();
+                    if (call != null) call.reject(lastError);
+                    return;
+                }
+            } catch (SecurityException ex) {
+                lastError = "Bluetooth permission required";
+                isConnecting = false;
+                emitStatus();
+                if (call != null) call.reject(lastError);
+                return;
+            }
+
+            closeSocketQuietly();
+            isConnected = false;
+            isConnecting = true;
+            lastError = null;
+            emitStatus();
+
+            BluetoothDevice device;
+            try {
+                device = adapter.getRemoteDevice(address);
+            } catch (IllegalArgumentException ex) {
+                lastError = "Invalid Bluetooth address";
+                isConnecting = false;
+                emitStatus();
+                if (call != null) call.reject(lastError);
+                return;
+            }
+
+            String devName = address;
+            try {
+                if (device.getName() != null && !device.getName().trim().isEmpty()) {
+                    devName = device.getName();
+                }
+            } catch (SecurityException ignored) {
+            }
+
+            BluetoothSocket socket = null;
+            try {
+                try {
+                    adapter.cancelDiscovery();
+                } catch (SecurityException ignored) {
+                }
+
+                // Try secure RFCOMM first, then insecure RFCOMM (best Android 8.0 <-> Galaxy S25 compatibility)
+                try {
+                    socket = device.createRfcommSocketToServiceRecord(SERVICE_UUID);
+                    socket.connect();
+                } catch (IOException secureEx) {
+                    Log.w(TAG, "Secure RFCOMM connect failed, trying insecure RFCOMM", secureEx);
+                    if (socket != null) {
+                        try { socket.close(); } catch (IOException ignored) {}
+                    }
+                    socket = device.createInsecureRfcommSocketToServiceRecord(SERVICE_UUID);
+                    socket.connect();
+                }
+
+                if (myGen != connectGeneration || manualDisconnect) {
+                    try { socket.close(); } catch (IOException ignored) {}
+                    return;
+                }
+
+                activeSocket = socket;
+                activeOutput = socket.getOutputStream();
+                isConnected = true;
+                isConnecting = false;
+                connectedName = devName;
+                connectedAddress = address;
+                lastError = null;
+
+                getPrefs().edit()
+                        .putString(KEY_LAST_ADDRESS, address)
+                        .putString(KEY_LAST_NAME, devName)
+                        .putBoolean(KEY_AUTO_CONNECT, true)
+                        .apply();
+
+                emitStatus();
+                if (call != null) {
+                    call.resolve(buildStatusObject());
+                }
+
+                // Ask phone companion to immediately send current playback + volume state
+                try {
+                    JSONObject hello = new JSONObject();
+                    hello.put("type", "hello");
+                    writeJsonLine(hello);
+                } catch (Exception ignored) {
+                }
+
+                readLoop(socket, address, myGen);
+            } catch (Exception ex) {
+                if (socket != null) {
+                    try { socket.close(); } catch (IOException ignored) {}
+                }
+                isConnected = false;
+                isConnecting = false;
+                if (!silentAuto) {
+                    lastError = "Open Pulse Companion on " + devName + " first";
+                }
+                emitStatus();
+                if (call != null) {
+                    call.reject(lastError != null ? lastError : "Bluetooth connection failed");
+                }
+            }
+        });
+    }
+
+    private void readLoop(BluetoothSocket socket, String address, int myGen) {
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8), 65536)) {
+            String line;
+            while (myGen == connectGeneration && !manualDisconnect && (line = reader.readLine()) != null) {
+                if (line.trim().isEmpty()) continue;
+                handleIncomingLine(line);
+            }
+        } catch (IOException ex) {
+            Log.d(TAG, "Bluetooth read loop ended: " + ex.getMessage());
+        } finally {
+            if (myGen == connectGeneration) {
+                closeSocketQuietly();
+                isConnected = false;
+                isConnecting = false;
+                failAllPendingProxies("Bluetooth connection lost");
+                emitStatus();
+
+                // Gentle background auto-reconnect if user did not manually disconnect
+                if (!manualDisconnect && getPrefs().getBoolean(KEY_AUTO_CONNECT, false)) {
+                    ioExecutor.execute(() -> {
+                        try {
+                            Thread.sleep(4500);
+                        } catch (InterruptedException ignored) {
+                            return;
+                        }
+                        if (!manualDisconnect && !isConnected && myGen == connectGeneration) {
+                            connectInternal(address, null, true);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    private void handleIncomingLine(String line) {
+        try {
+            JSONObject msg = new JSONObject(line);
+            String type = msg.optString("type", "");
+            if ("state".equals(type)) {
+                JSObject stateObj = JSObject.fromJSONObject(msg);
+                notifyListeners("btState", stateObj, true);
+            } else if ("http_response".equals(type)) {
+                String id = msg.optString("id", "");
+                CompletableFuture<JSObject> future = pendingProxyCalls.remove(id);
+                if (future != null) {
+                    JSObject resp = new JSObject();
+                    resp.put("status", msg.optInt("status", 502));
+                    resp.put("body", msg.optString("body", ""));
+                    future.complete(resp);
+                }
+            }
+        } catch (Exception ex) {
+            Log.w(TAG, "Malformed Bluetooth message ignored", ex);
+        }
+    }
+
+    private void writeJsonLine(JSONObject payload) throws IOException {
+        byte[] data = (payload.toString() + "\n").getBytes(StandardCharsets.UTF_8);
+        synchronized (writeLock) {
+            OutputStream out = activeOutput;
+            if (out == null) {
+                throw new IOException("Bluetooth stream closed");
+            }
+            out.write(data);
+            out.flush();
+        }
+    }
+
+    private void closeSocketQuietly() {
+        synchronized (writeLock) {
+            if (activeOutput != null) {
+                try { activeOutput.close(); } catch (IOException ignored) {}
+                activeOutput = null;
+            }
+            if (activeSocket != null) {
+                try { activeSocket.close(); } catch (IOException ignored) {}
+                activeSocket = null;
+            }
+        }
+    }
+
+    private void failAllPendingProxies(String reason) {
+        for (String key : pendingProxyCalls.keySet()) {
+            CompletableFuture<JSObject> f = pendingProxyCalls.remove(key);
+            if (f != null) {
+                f.completeExceptionally(new IOException(reason));
+            }
+        }
+    }
+}

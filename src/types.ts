@@ -15,12 +15,22 @@ export interface TrackItem {
   accentTint?: string;
 }
 
+export interface PlaylistSummary {
+  id: string;
+  uri: string;
+  name: string;
+  trackCount: number;
+  artworkUrl: string;
+  ownerName?: string;
+}
+
 export interface PlaybackDevice {
   id: string;
   name: string;
   type: string;
   isActive: boolean;
   volumePercent: number;
+  supportsVolume?: boolean;
 }
 
 export interface PlaybackState {
@@ -40,3 +50,37 @@ export interface AuthStatus {
   displayName: string | null;
   redirectUri: string;
 }
+
+export interface BluetoothDeviceItem {
+  name: string;
+  address: string;
+  isPhone: boolean;
+}
+
+export interface BluetoothStatus {
+  available: boolean;
+  enabled: boolean;
+  connected: boolean;
+  connecting: boolean;
+  deviceName: string | null;
+  deviceAddress: string | null;
+  lastError: string | null;
+}
+
+export interface BluetoothPlaybackSnapshot {
+  connected: boolean;
+  deviceName: string;
+  hasMediaSession: boolean;
+  isPlaying: boolean;
+  title: string;
+  artist: string;
+  album: string;
+  durationMs: number;
+  progressMs: number;
+  volumePercent: number;
+  hasInternet: boolean;
+  artworkBase64?: string;
+}
+
+export type ConnectionMode = 'hybrid' | 'bluetooth' | 'spotify' | 'preview';
+

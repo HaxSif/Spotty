@@ -41,6 +41,31 @@ if (fs.existsSync(manifestPath)) {
     );
   }
 
+  // Prevent Android 8.0 soft keyboard from squishing or shifting the circular 466x466 watch viewport
+  if (manifest.includes('android:windowSoftInputMode=')) {
+    manifest = manifest.replace(
+      /android:windowSoftInputMode="[^"]*"/,
+      'android:windowSoftInputMode="adjustNothing"'
+    );
+  } else {
+    manifest = manifest.replace(
+      '<activity',
+      '<activity\n            android:windowSoftInputMode="adjustNothing"'
+    );
+  }
+
+  // Add Bluetooth permissions for offline Galaxy S25 Companion volume & media control (Android 8.0+)
+  const btPermissions = [
+    '<uses-permission android:name="android.permission.BLUETOOTH" />',
+    '<uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />',
+    '<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />',
+  ];
+  for (const perm of btPermissions) {
+    if (!manifest.includes(perm)) {
+      manifest = manifest.replace('<application', `${perm}\n    <application`);
+    }
+  }
+
   // Add pulse466://callback intent-filter for Spotify OAuth PKCE return
   if (!manifest.includes('android:scheme="pulse466"')) {
     const deepLinkFilter = `
@@ -55,7 +80,7 @@ if (fs.existsSync(manifestPath)) {
   }
 
   fs.writeFileSync(manifestPath, manifest, 'utf8');
-  console.log('Configured pulse466://callback deep link in AndroidManifest.xml');
+  console.log('Configured pulse466://callback deep link and Bluetooth permissions in AndroidManifest.xml');
 }
 
 // 3. Configure pure OLED black window background and fullscreen no-action-bar style
@@ -88,3 +113,26 @@ if (fs.existsSync(stylesPath)) {
   fs.writeFileSync(stylesPath, oledStyles, 'utf8');
   console.log('Configured OLED black fullscreen theme in styles.xml');
 }
+
+// 4. Inject native PulseBluetoothPlugin.java and register it in MainActivity.java
+const javaPkgDir = path.join(androidDir, 'app/src/main/java/com/pulse466/spotify');
+const pluginSource = path.resolve(process.cwd(), 'scripts/android-native/PulseBluetoothPlugin.java');
+if (fs.existsSync(javaPkgDir) && fs.existsSync(pluginSource)) {
+  fs.copyFileSync(pluginSource, path.join(javaPkgDir, 'PulseBluetoothPlugin.java'));
+  const mainActivityJava = `package com.pulse466.spotify;
+
+import android.os.Bundle;
+import com.getcapacitor.BridgeActivity;
+
+public class MainActivity extends BridgeActivity {
+    @Override
+    public void onCreate(Bundle savedInstanceState) {
+        registerPlugin(PulseBluetoothPlugin.class);
+        super.onCreate(savedInstanceState);
+    }
+}
+`;
+  fs.writeFileSync(path.join(javaPkgDir, 'MainActivity.java'), mainActivityJava, 'utf8');
+  console.log('Injected PulseBluetoothPlugin.java and registered plugin in MainActivity.java');
+}
+
