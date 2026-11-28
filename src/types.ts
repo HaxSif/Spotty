@@ -1,0 +1,42 @@
+export type RepeatMode = 'off' | 'context' | 'track';
+
+export type DisplayShape = 'round' | 'square';
+
+export type WatchScreen = 'player' | 'queue' | 'search' | 'devices' | 'volume';
+
+export interface TrackItem {
+  id: string;
+  uri: string;
+  title: string;
+  artist: string;
+  album: string;
+  durationMs: number;
+  artworkUrl: string;
+  accentTint?: string;
+}
+
+export interface PlaybackDevice {
+  id: string;
+  name: string;
+  type: string;
+  isActive: boolean;
+  volumePercent: number;
+}
+
+export interface PlaybackState {
+  isPlaying: boolean;
+  progressMs: number;
+  shuffle: boolean;
+  repeat: RepeatMode;
+  volumePercent: number;
+  isLiked: boolean;
+  device: PlaybackDevice | null;
+  track: TrackItem;
+}
+
+export interface AuthStatus {
+  configured: boolean;
+  authenticated: boolean;
+  displayName: string | null;
+  redirectUri: string;
+}

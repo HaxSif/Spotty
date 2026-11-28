@@ -1,0 +1,6 @@
+{
+  "name": "Pulse 466 — Android Spotify Controller",
+  "description": "Ultra-lightweight Spotify playback controller engineered for 466 × 466 Android Wear OS and micro-displays.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

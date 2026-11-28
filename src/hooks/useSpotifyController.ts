@@ -1,0 +1,1216 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { App as CapacitorApp } from '@capacitor/app';
+import { PREVIEW_DEVICES, PREVIEW_TRACKS } from '../data/previewTracks';
+import {
+  getNativeClientId,
+  handleNativePkceCallbackUrl,
+  isNativeAndroidApp,
+  loadNativeTokens,
+  NATIVE_REDIRECT_URI,
+  nativeFetchDevices,
+  nativeFetchLiked,
+  nativeFetchQueue,
+  nativeFetchState,
+  nativePlayTracks,
+  nativeSearchTracks,
+  nativeSpotifyRequest,
+  saveNativeTokens,
+  startNativePkceLogin,
+  type NativePkceTokens,
+} from '../lib/spotifyPkce';
+import type {
+  AuthStatus,
+  PlaybackDevice,
+  PlaybackState,
+  RepeatMode,
+  TrackItem,
+} from '../types';
+
+const INITIAL_PREVIEW_STATE: PlaybackState = {
+  isPlaying: true,
+  progressMs: 78_000,
+  shuffle: false,
+  repeat: 'off',
+  volumePercent: 68,
+  isLiked: true,
+  device: PREVIEW_DEVICES[0],
+  track: PREVIEW_TRACKS[0],
+};
+
+export const LOOPBACK_REDIRECT_URI = 'http://127.0.0.1:3000/auth/callback';
+
+interface PreparedAuth {
+  url: string;
+  state: string;
+  mode: 'auto' | 'loopback';
+  fetchedAt: number;
+}
+
+export function useSpotifyController() {
+  const isNativeApp = isNativeAndroidApp();
+  const isInIframe = !isNativeApp && typeof window !== 'undefined' && window.self !== window.top;
+
+  // Web mode: opaque server session token in React memory only (never localStorage)
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+
+  // Native Android APK mode: PKCE tokens persisted inside Android's private app sandbox
+  const [nativeTokens, setNativeTokens] = useState<NativePkceTokens | null>(() =>
+    isNativeApp ? loadNativeTokens() : null
+  );
+  const nativeTokensRef = useRef<NativePkceTokens | null>(nativeTokens);
+  useEffect(() => {
+    nativeTokensRef.current = nativeTokens;
+  }, [nativeTokens]);
+
+  const [authStatus, setAuthStatus] = useState<AuthStatus>(() => {
+    if (isNativeApp) {
+      const initialNative = loadNativeTokens();
+      return {
+        configured: Boolean(getNativeClientId()),
+        authenticated: Boolean(initialNative),
+        displayName: initialNative?.displayName ?? null,
+        redirectUri: NATIVE_REDIRECT_URI,
+      };
+    }
+    return {
+      configured: false,
+      authenticated: false,
+      displayName: null,
+      redirectUri: isInIframe ? LOOPBACK_REDIRECT_URI : `${window.location.origin}/auth/callback`,
+    };
+  });
+
+  const [isConnecting, setIsConnecting] = useState(false);
+  const [awaitingCallbackPaste, setAwaitingCallbackPaste] = useState(false);
+  const [isExchangingCode, setIsExchangingCode] = useState(false);
+  const [preparedAuth, setPreparedAuth] = useState<PreparedAuth | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  // Local preview state
+  const [previewTrackIndex, setPreviewTrackIndex] = useState(0);
+  const [likedPreviewIds, setLikedPreviewIds] = useState<Record<string, boolean>>({
+    'preview-1': true,
+  });
+  const [previewDevices, setPreviewDevices] = useState<PlaybackDevice[]>(PREVIEW_DEVICES);
+  const [previewState, setPreviewState] = useState<PlaybackState>(INITIAL_PREVIEW_STATE);
+
+  // Live Spotify state
+  const [liveState, setLiveState] = useState<PlaybackState | null>(null);
+  const [liveDevices, setLiveDevices] = useState<PlaybackDevice[]>([]);
+  const [liveQueue, setLiveQueue] = useState<TrackItem[]>([]);
+  const [liveLikedTracks, setLiveLikedTracks] = useState<TrackItem[]>([]);
+  const [liveLikedTotal, setLiveLikedTotal] = useState(0);
+  const [liveLikedNextOffset, setLiveLikedNextOffset] = useState<number | null>(null);
+  const [likedLoading, setLikedLoading] = useState(false);
+  const [likedLoadingMore, setLikedLoadingMore] = useState(false);
+  const [searchResults, setSearchResults] = useState<TrackItem[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [noActiveDevice, setNoActiveDevice] = useState(false);
+
+  const feedbackTimerRef = useRef<number | null>(null);
+  const claimPollRef = useRef<number | null>(null);
+  const popupWatchRef = useRef<number | null>(null);
+  const likedNextOffsetRef = useRef<number | null>(null);
+
+  const stopPendingAuthWatchers = useCallback(() => {
+    if (claimPollRef.current) {
+      window.clearInterval(claimPollRef.current);
+      claimPollRef.current = null;
+    }
+    if (popupWatchRef.current) {
+      window.clearInterval(popupWatchRef.current);
+      popupWatchRef.current = null;
+    }
+  }, []);
+
+  const showFeedback = useCallback((message: string) => {
+    setFeedback(message);
+    if (feedbackTimerRef.current) {
+      window.clearTimeout(feedbackTimerRef.current);
+    }
+    feedbackTimerRef.current = window.setTimeout(() => {
+      setFeedback(null);
+    }, 4000);
+  }, []);
+
+  const authHeaders = useCallback(
+    (tokenOverride?: string | null): HeadersInit => {
+      const token = tokenOverride ?? sessionToken;
+      return token
+        ? {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          }
+        : { 'Content-Type': 'application/json' };
+    },
+    [sessionToken]
+  );
+
+  // Web-only: pre-fetch a fresh Spotify OAuth URL so window.open runs synchronously
+  const prepareAuthUrl = useCallback(
+    async (modeOverride?: 'auto' | 'loopback'): Promise<PreparedAuth | null> => {
+      if (isNativeApp) return null;
+      const mode = modeOverride ?? (isInIframe ? 'loopback' : 'auto');
+      try {
+        const origin = encodeURIComponent(window.location.origin);
+        const res = await fetch(`/api/auth/url?mode=${mode}&origin=${origin}`);
+        if (!res.ok) return null;
+        const data = (await res.json()) as { url?: string; state?: string };
+        if (data.url && data.state && data.url.startsWith('https://accounts.spotify.com/authorize?')) {
+          const next: PreparedAuth = {
+            url: data.url,
+            state: data.state,
+            mode,
+            fetchedAt: Date.now(),
+          };
+          setPreparedAuth(next);
+          return next;
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    },
+    [isInIframe, isNativeApp]
+  );
+
+  const refreshAuthStatus = useCallback(
+    async (tokenOverride?: string | null) => {
+      if (isNativeApp) return;
+      try {
+        const origin = encodeURIComponent(window.location.origin);
+        const res = await fetch(`/api/auth/status?origin=${origin}`, {
+          headers: authHeaders(tokenOverride),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as AuthStatus;
+          setAuthStatus({
+            ...data,
+            redirectUri: isInIframe ? LOOPBACK_REDIRECT_URI : data.redirectUri,
+          });
+          if (data.configured && !data.authenticated) {
+            void prepareAuthUrl();
+          }
+        }
+      } catch {
+        // Keep fallback status
+      }
+    },
+    [authHeaders, isInIframe, isNativeApp, prepareAuthUrl]
+  );
+
+  useEffect(() => {
+    void refreshAuthStatus();
+    return () => stopPendingAuthWatchers();
+  }, [refreshAuthStatus, stopPendingAuthWatchers]);
+
+  // Native Android APK: listen for pulse466://callback deep link return from Spotify
+  useEffect(() => {
+    if (!isNativeApp) return;
+
+    let active = true;
+    const listenerPromise = CapacitorApp.addListener('appUrlOpen', async (event) => {
+      if (!active || !event.url.startsWith(NATIVE_REDIRECT_URI)) return;
+      try {
+        const tokens = await handleNativePkceCallbackUrl(event.url);
+        if (tokens && active) {
+          nativeTokensRef.current = tokens;
+          setNativeTokens(tokens);
+          setIsConnecting(false);
+          setAuthStatus({
+            configured: true,
+            authenticated: true,
+            displayName: tokens.displayName,
+            redirectUri: NATIVE_REDIRECT_URI,
+          });
+          showFeedback('Connected to Spotify');
+        }
+      } catch (err) {
+        if (active) {
+          setIsConnecting(false);
+          showFeedback(err instanceof Error ? err.message : 'Spotify sign-in failed');
+        }
+      }
+    });
+
+    return () => {
+      active = false;
+      void listenerPromise.then((handle) => handle.remove());
+    };
+  }, [isNativeApp, showFeedback]);
+
+  const handleNativeAuthExpired = useCallback(() => {
+    saveNativeTokens(null);
+    nativeTokensRef.current = null;
+    setNativeTokens(null);
+    setLiveState(null);
+    setAuthStatus((prev) => ({ ...prev, authenticated: false, displayName: null }));
+    showFeedback('Spotify session expired. Tap to reconnect.');
+  }, [showFeedback]);
+
+  // Fetch live Spotify playback state (both Native PKCE and Web Server modes)
+  const fetchLiveState = useCallback(
+    async (tokenOverride?: string | null) => {
+      if (isNativeApp) {
+        const tokens = nativeTokensRef.current;
+        if (!tokens) return;
+        try {
+          const result = await nativeFetchState(tokens);
+          if (result.tokens !== tokens) {
+            nativeTokensRef.current = result.tokens;
+            setNativeTokens(result.tokens);
+          }
+          if (result.active && result.playback) {
+            setLiveState(result.playback);
+            setNoActiveDevice(false);
+          } else {
+            setNoActiveDevice(true);
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message === 'AUTH_EXPIRED') {
+            handleNativeAuthExpired();
+          }
+        }
+        return;
+      }
+
+      const token = tokenOverride ?? sessionToken;
+      if (!token) return;
+
+      try {
+        const res = await fetch('/api/spotify/state', {
+          headers: authHeaders(token),
+        });
+        if (res.status === 401) {
+          setSessionToken(null);
+          setLiveState(null);
+          setAuthStatus((prev) => ({ ...prev, authenticated: false, displayName: null }));
+          showFeedback('Spotify session expired. Reconnect to resume.');
+          return;
+        }
+        if (!res.ok) return;
+        const data = (await res.json()) as { active: boolean; playback: PlaybackState | null };
+        if (data.active && data.playback) {
+          setLiveState(data.playback);
+          setNoActiveDevice(false);
+        } else {
+          setNoActiveDevice(true);
+        }
+      } catch {
+        // Silent retry on next poll
+      }
+    },
+    [authHeaders, handleNativeAuthExpired, isNativeApp, sessionToken, showFeedback]
+  );
+
+  const completeAuthentication = useCallback(
+    (nextToken: string, displayName: string) => {
+      stopPendingAuthWatchers();
+      setSessionToken(nextToken);
+      setIsConnecting(false);
+      setAwaitingCallbackPaste(false);
+      setIsExchangingCode(false);
+      setAuthStatus((prev) => ({
+        ...prev,
+        authenticated: true,
+        displayName: displayName || 'Spotify User',
+      }));
+      showFeedback('Connected to Spotify');
+      void fetchLiveState(nextToken);
+    },
+    [fetchLiveState, showFeedback, stopPendingAuthWatchers]
+  );
+
+  // Web-only: handle same-tab OAuth return
+  useEffect(() => {
+    if (isNativeApp) return;
+    const hash = window.location.hash;
+    if (!hash.startsWith('#auth_claim=')) return;
+    const state = decodeURIComponent(hash.slice('#auth_claim='.length));
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    if (!/^[a-f0-9]{48}$/.test(state)) return;
+
+    void (async () => {
+      try {
+        const res = await fetch('/api/auth/claim', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          ready?: boolean;
+          sessionToken?: string;
+          displayName?: string;
+        };
+        if (data.ready && data.sessionToken) {
+          completeAuthentication(data.sessionToken, data.displayName || 'Spotify User');
+        }
+      } catch {
+        // Ignore transient claim error
+      }
+    })();
+  }, [completeAuthentication, isNativeApp]);
+
+  const refreshDevices = useCallback(async () => {
+    if (isNativeApp) {
+      const tokens = nativeTokensRef.current;
+      if (!tokens) return;
+      try {
+        const res = await nativeFetchDevices(tokens);
+        if (res.tokens !== tokens) {
+          nativeTokensRef.current = res.tokens;
+          setNativeTokens(res.tokens);
+        }
+        setLiveDevices(res.devices);
+      } catch {
+        // Ignore transient error
+      }
+      return;
+    }
+
+    if (!sessionToken) return;
+    try {
+      const res = await fetch('/api/spotify/devices', { headers: authHeaders() });
+      if (res.ok) {
+        const data = (await res.json()) as { devices: PlaybackDevice[] };
+        setLiveDevices(data.devices || []);
+      }
+    } catch {
+      // Ignore transient error
+    }
+  }, [authHeaders, isNativeApp, sessionToken]);
+
+  const refreshQueue = useCallback(async () => {
+    if (isNativeApp) {
+      const tokens = nativeTokensRef.current;
+      if (!tokens) return;
+      try {
+        const res = await nativeFetchQueue(tokens);
+        if (res.tokens !== tokens) {
+          nativeTokensRef.current = res.tokens;
+          setNativeTokens(res.tokens);
+        }
+        setLiveQueue(res.queue);
+      } catch {
+        // Ignore transient error
+      }
+      return;
+    }
+
+    if (!sessionToken) return;
+    try {
+      const res = await fetch('/api/spotify/queue', { headers: authHeaders() });
+      if (res.ok) {
+        const data = (await res.json()) as { queue: TrackItem[] };
+        setLiveQueue(data.queue || []);
+      }
+    } catch {
+      // Ignore transient error
+    }
+  }, [authHeaders, isNativeApp, sessionToken]);
+
+  const fetchLikedTracks = useCallback(
+    async (append = false) => {
+      const offset = append && likedNextOffsetRef.current !== null ? likedNextOffsetRef.current : 0;
+
+      if (isNativeApp) {
+        const tokens = nativeTokensRef.current;
+        if (!tokens) return;
+        if (append) setLikedLoadingMore(true);
+        else setLikedLoading(true);
+        try {
+          const data = await nativeFetchLiked(tokens, offset);
+          if (data.tokens !== tokens) {
+            nativeTokensRef.current = data.tokens;
+            setNativeTokens(data.tokens);
+          }
+          setLiveLikedTracks((prev) => {
+            if (!append) return data.tracks;
+            const seen = new Set(prev.map((t) => t.id));
+            const merged = [...prev];
+            for (const track of data.tracks) {
+              if (!seen.has(track.id)) {
+                seen.add(track.id);
+                merged.push(track);
+              }
+            }
+            return merged;
+          });
+          setLiveLikedTotal(data.total);
+          likedNextOffsetRef.current = data.nextOffset;
+          setLiveLikedNextOffset(data.nextOffset);
+        } catch {
+          showFeedback('Could not load Liked Songs');
+        } finally {
+          setLikedLoading(false);
+          setLikedLoadingMore(false);
+        }
+        return;
+      }
+
+      if (!sessionToken) return;
+      if (append) setLikedLoadingMore(true);
+      else setLikedLoading(true);
+      try {
+        const res = await fetch(`/api/spotify/liked?limit=25&offset=${offset}`, {
+          headers: authHeaders(),
+        });
+        if (!res.ok) {
+          showFeedback('Could not load Liked Songs');
+          return;
+        }
+        const data = (await res.json()) as {
+          tracks: TrackItem[];
+          total: number;
+          nextOffset: number | null;
+        };
+        setLiveLikedTracks((prev) => {
+          if (!append) return data.tracks || [];
+          const seen = new Set(prev.map((t) => t.id));
+          const merged = [...prev];
+          for (const track of data.tracks || []) {
+            if (!seen.has(track.id)) {
+              seen.add(track.id);
+              merged.push(track);
+            }
+          }
+          return merged;
+        });
+        setLiveLikedTotal(data.total ?? 0);
+        const nextOff = data.nextOffset ?? null;
+        likedNextOffsetRef.current = nextOff;
+        setLiveLikedNextOffset(nextOff);
+      } catch {
+        showFeedback('Network error loading Liked Songs');
+      } finally {
+        setLikedLoading(false);
+        setLikedLoadingMore(false);
+      }
+    },
+    [authHeaders, isNativeApp, sessionToken, showFeedback]
+  );
+
+  const searchTracks = useCallback(
+    async (query: string) => {
+      const trimmed = query.trim();
+      if (!trimmed) {
+        setSearchResults([]);
+        setSearchLoading(false);
+        return;
+      }
+
+      if (isNativeApp) {
+        const tokens = nativeTokensRef.current;
+        if (!tokens) {
+          const needle = trimmed.toLowerCase();
+          setSearchResults(
+            PREVIEW_TRACKS.filter(
+              (t) =>
+                t.title.toLowerCase().includes(needle) ||
+                t.artist.toLowerCase().includes(needle) ||
+                t.album.toLowerCase().includes(needle)
+            )
+          );
+          return;
+        }
+        setSearchLoading(true);
+        try {
+          const res = await nativeSearchTracks(tokens, trimmed);
+          if (res.tokens !== tokens) {
+            nativeTokensRef.current = res.tokens;
+            setNativeTokens(res.tokens);
+          }
+          setSearchResults(res.tracks);
+        } catch {
+          showFeedback('Spotify search failed');
+        } finally {
+          setSearchLoading(false);
+        }
+        return;
+      }
+
+      if (!sessionToken) {
+        const needle = trimmed.toLowerCase();
+        setSearchResults(
+          PREVIEW_TRACKS.filter(
+            (t) =>
+              t.title.toLowerCase().includes(needle) ||
+              t.artist.toLowerCase().includes(needle) ||
+              t.album.toLowerCase().includes(needle)
+          )
+        );
+        return;
+      }
+
+      setSearchLoading(true);
+      try {
+        const res = await fetch(`/api/spotify/search?q=${encodeURIComponent(trimmed)}`, {
+          headers: authHeaders(),
+        });
+        if (!res.ok) {
+          showFeedback('Spotify search failed');
+          return;
+        }
+        const data = (await res.json()) as { tracks: TrackItem[] };
+        setSearchResults(data.tracks || []);
+      } catch {
+        showFeedback('Network error searching Spotify');
+      } finally {
+        setSearchLoading(false);
+      }
+    },
+    [authHeaders, isNativeApp, sessionToken, showFeedback]
+  );
+
+  const clearSearch = useCallback(() => {
+    setSearchResults([]);
+    setSearchLoading(false);
+  }, []);
+
+  // Web-only: listen for OAuth popup postMessage
+  useEffect(() => {
+    if (isNativeApp) return;
+    const handleMessage = (event: MessageEvent) => {
+      const origin = event.origin;
+      const isTrustedOrigin =
+        origin === window.location.origin ||
+        origin.endsWith('.run.app') ||
+        origin.includes('localhost');
+      if (!isTrustedOrigin) return;
+
+      if (event.data?.type === 'OAUTH_AUTH_SUCCESS' && typeof event.data.sessionToken === 'string') {
+        completeAuthentication(
+          event.data.sessionToken,
+          typeof event.data.displayName === 'string' ? event.data.displayName : 'Spotify User'
+        );
+      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        stopPendingAuthWatchers();
+        setIsConnecting(false);
+        showFeedback('Spotify sign-in was cancelled or failed.');
+        void prepareAuthUrl();
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [completeAuthentication, isNativeApp, prepareAuthUrl, showFeedback, stopPendingAuthWatchers]);
+
+  const isAuthenticated = isNativeApp ? Boolean(nativeTokens) : Boolean(sessionToken);
+
+  // Poll live Spotify state every 3.5s while connected
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    void fetchLiveState();
+    void refreshDevices();
+    void refreshQueue();
+    void fetchLikedTracks(false);
+
+    const interval = window.setInterval(() => {
+      void fetchLiveState();
+    }, 3500);
+
+    return () => window.clearInterval(interval);
+  }, [fetchLikedTracks, fetchLiveState, isAuthenticated, refreshDevices, refreshQueue]);
+
+  // Lightweight 1-second local progress ticker (battery friendly for Android 8.0 / Wear OS)
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (isAuthenticated && liveState) {
+        if (!liveState.isPlaying) return;
+        setLiveState((prev) => {
+          if (!prev || !prev.isPlaying) return prev;
+          return {
+            ...prev,
+            progressMs: Math.min(prev.track.durationMs, prev.progressMs + 1000),
+          };
+        });
+        return;
+      }
+
+      setPreviewState((prev) => {
+        if (!prev.isPlaying) return prev;
+        const nextMs = prev.progressMs + 1000;
+        if (nextMs >= prev.track.durationMs) {
+          if (prev.repeat === 'track') {
+            return { ...prev, progressMs: 0 };
+          }
+          const nextIdx = prev.shuffle
+            ? Math.floor(Math.random() * PREVIEW_TRACKS.length)
+            : (previewTrackIndex + 1) % PREVIEW_TRACKS.length;
+          setPreviewTrackIndex(nextIdx);
+          const nextTrack = PREVIEW_TRACKS[nextIdx];
+          return {
+            ...prev,
+            track: nextTrack,
+            progressMs: 0,
+            isLiked: Boolean(likedPreviewIds[nextTrack.id]),
+          };
+        }
+        return { ...prev, progressMs: nextMs };
+      });
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [isAuthenticated, likedPreviewIds, liveState, previewTrackIndex]);
+
+  const isLiveMode = isAuthenticated && authStatus.authenticated;
+  const playback: PlaybackState = isLiveMode && liveState ? liveState : previewState;
+  const devices: PlaybackDevice[] = isLiveMode ? liveDevices : previewDevices;
+  const queue: TrackItem[] = isLiveMode && liveQueue.length > 0 ? liveQueue : PREVIEW_TRACKS;
+  const previewLikedList = PREVIEW_TRACKS.filter((t) => Boolean(likedPreviewIds[t.id]));
+  const likedTracks: TrackItem[] = isLiveMode ? liveLikedTracks : previewLikedList;
+  const likedTotal = isLiveMode ? liveLikedTotal : previewLikedList.length;
+  const likedHasMore = isLiveMode && liveLikedNextOffset !== null;
+
+  const startClaimPolling = useCallback(
+    (state: string, popup: Window | null) => {
+      stopPendingAuthWatchers();
+      const startedAt = Date.now();
+
+      claimPollRef.current = window.setInterval(async () => {
+        if (Date.now() - startedAt > 120_000) {
+          stopPendingAuthWatchers();
+          setIsConnecting(false);
+          return;
+        }
+        try {
+          const res = await fetch('/api/auth/claim', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ state }),
+          });
+          if (!res.ok) return;
+          const data = (await res.json()) as {
+            ready?: boolean;
+            sessionToken?: string;
+            displayName?: string;
+          };
+          if (data.ready && data.sessionToken) {
+            completeAuthentication(data.sessionToken, data.displayName || 'Spotify User');
+          }
+        } catch {
+          // Retry next tick
+        }
+      }, 1500);
+
+      if (popup) {
+        popupWatchRef.current = window.setInterval(() => {
+          if (popup.closed) {
+            if (popupWatchRef.current) {
+              window.clearInterval(popupWatchRef.current);
+              popupWatchRef.current = null;
+            }
+            window.setTimeout(() => {
+              setIsConnecting((current) => {
+                if (current) {
+                  void prepareAuthUrl();
+                }
+                return false;
+              });
+            }, 2000);
+          }
+        }, 500);
+      }
+    },
+    [completeAuthentication, prepareAuthUrl, stopPendingAuthWatchers]
+  );
+
+  const connectSpotify = useCallback(async () => {
+    if (isNativeApp) {
+      setIsConnecting(true);
+      try {
+        await startNativePkceLogin();
+      } catch (err) {
+        setIsConnecting(false);
+        showFeedback(err instanceof Error ? err.message : 'Could not open Spotify sign-in');
+      }
+      return;
+    }
+
+    const mode: 'auto' | 'loopback' = isInIframe ? 'loopback' : 'auto';
+    setIsConnecting(true);
+
+    const isPreparedFresh =
+      preparedAuth &&
+      preparedAuth.mode === mode &&
+      Date.now() - preparedAuth.fetchedAt < 8 * 60 * 1000;
+    let activeAuth = isPreparedFresh ? preparedAuth : null;
+
+    if (!activeAuth) {
+      activeAuth = await prepareAuthUrl(mode);
+    }
+
+    if (!activeAuth) {
+      setIsConnecting(false);
+      showFeedback('Add SPOTIFY_CLIENT_ID & SPOTIFY_CLIENT_SECRET in Secrets.');
+      return;
+    }
+
+    const popup = window.open(
+      activeAuth.url,
+      'spotify_oauth_popup',
+      'width=520,height=680,menubar=no,toolbar=no,status=no'
+    );
+
+    if (!popup) {
+      setIsConnecting(false);
+      showFeedback('Allow popups to open Spotify sign-in.');
+      return;
+    }
+
+    if (mode === 'loopback') {
+      setIsConnecting(false);
+      setAwaitingCallbackPaste(true);
+      showFeedback('Click Agree in Spotify, then paste the popup URL below.');
+    } else {
+      startClaimPolling(activeAuth.state, popup);
+    }
+
+    setPreparedAuth(null);
+  }, [isInIframe, isNativeApp, prepareAuthUrl, preparedAuth, showFeedback, startClaimPolling]);
+
+  const completeManualExchange = useCallback(
+    async (callbackUrl: string): Promise<boolean> => {
+      const trimmed = callbackUrl.trim();
+      if (!trimmed) {
+        showFeedback('Paste the URL from the Spotify popup address bar.');
+        return false;
+      }
+      setIsExchangingCode(true);
+      try {
+        const res = await fetch('/api/auth/exchange', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ callbackUrl: trimmed }),
+        });
+        const data = (await res.json()) as {
+          sessionToken?: string;
+          displayName?: string;
+          error?: string;
+        };
+        if (!res.ok || !data.sessionToken) {
+          setIsExchangingCode(false);
+          showFeedback(data.error || 'Could not verify Spotify callback URL.');
+          void prepareAuthUrl();
+          return false;
+        }
+        completeAuthentication(data.sessionToken, data.displayName || 'Spotify User');
+        return true;
+      } catch {
+        setIsExchangingCode(false);
+        showFeedback('Network error completing Spotify sign-in.');
+        return false;
+      }
+    },
+    [completeAuthentication, prepareAuthUrl, showFeedback]
+  );
+
+  const disconnectSpotify = useCallback(async () => {
+    stopPendingAuthWatchers();
+    if (isNativeApp) {
+      saveNativeTokens(null);
+      nativeTokensRef.current = null;
+      setNativeTokens(null);
+    } else if (sessionToken) {
+      await fetch('/api/auth/disconnect', {
+        method: 'POST',
+        headers: authHeaders(),
+      }).catch(() => undefined);
+    }
+    setSessionToken(null);
+    setLiveState(null);
+    setLiveDevices([]);
+    setLiveQueue([]);
+    setLiveLikedTracks([]);
+    setLiveLikedTotal(0);
+    likedNextOffsetRef.current = null;
+    setLiveLikedNextOffset(null);
+    setSearchResults([]);
+    setNoActiveDevice(false);
+    setAwaitingCallbackPaste(false);
+    setAuthStatus((prev) => ({ ...prev, authenticated: false, displayName: null }));
+    showFeedback('Disconnected from Spotify');
+    if (!isNativeApp) {
+      void prepareAuthUrl();
+    }
+  }, [authHeaders, isNativeApp, prepareAuthUrl, sessionToken, showFeedback, stopPendingAuthWatchers]);
+
+  const sendWebCommand = useCallback(
+    async (path: string, method: 'PUT' | 'POST', body?: Record<string, unknown>) => {
+      if (!sessionToken) return false;
+      try {
+        const res = await fetch(path, {
+          method,
+          headers: authHeaders(),
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          showFeedback(err.error || 'Spotify command failed');
+          return false;
+        }
+        window.setTimeout(() => void fetchLiveState(), 350);
+        return true;
+      } catch {
+        showFeedback('Network error reaching Spotify');
+        return false;
+      }
+    },
+    [authHeaders, fetchLiveState, sessionToken, showFeedback]
+  );
+
+  const sendNativeCommand = useCallback(
+    async (endpoint: string, method: 'PUT' | 'POST' | 'DELETE', body?: Record<string, unknown>) => {
+      const tokens = nativeTokensRef.current;
+      if (!tokens) return false;
+      try {
+        const { response, tokens: nextTokens } = await nativeSpotifyRequest(tokens, endpoint, {
+          method,
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        if (nextTokens !== tokens) {
+          nativeTokensRef.current = nextTokens;
+          setNativeTokens(nextTokens);
+        }
+        if (response.status === 401) {
+          handleNativeAuthExpired();
+          return false;
+        }
+        if (!response.ok && response.status !== 204) {
+          showFeedback(
+            response.status === 404
+              ? 'Open Spotify on your phone first'
+              : 'Spotify command failed'
+          );
+          return false;
+        }
+        window.setTimeout(() => void fetchLiveState(), 350);
+        return true;
+      } catch {
+        showFeedback('Network error reaching Spotify');
+        return false;
+      }
+    },
+    [fetchLiveState, handleNativeAuthExpired, showFeedback]
+  );
+
+  const togglePlay = useCallback(() => {
+    if (isLiveMode) {
+      const nextPlaying = !(liveState?.isPlaying ?? false);
+      setLiveState((prev) => (prev ? { ...prev, isPlaying: nextPlaying } : prev));
+      if (isNativeApp) {
+        if (nextPlaying) {
+          const tokens = nativeTokensRef.current;
+          if (tokens) {
+            void nativePlayTracks(tokens)
+              .then((res) => {
+                if (res.tokens !== tokens) {
+                  nativeTokensRef.current = res.tokens;
+                  setNativeTokens(res.tokens);
+                }
+                window.setTimeout(() => void fetchLiveState(), 350);
+              })
+              .catch((err) =>
+                showFeedback(err instanceof Error ? err.message : 'Open Spotify on your phone')
+              );
+          }
+        } else {
+          void sendNativeCommand('/me/player/pause', 'PUT');
+        }
+      } else {
+        void sendWebCommand(nextPlaying ? '/api/spotify/play' : '/api/spotify/pause', 'PUT');
+      }
+      return;
+    }
+    setPreviewState((prev) => ({ ...prev, isPlaying: !prev.isPlaying }));
+  }, [fetchLiveState, isLiveMode, isNativeApp, liveState?.isPlaying, sendNativeCommand, sendWebCommand, showFeedback]);
+
+  const nextTrack = useCallback(() => {
+    if (isLiveMode) {
+      if (isNativeApp) {
+        void sendNativeCommand('/me/player/next', 'POST');
+      } else {
+        void sendWebCommand('/api/spotify/next', 'POST');
+      }
+      return;
+    }
+    const nextIdx = previewState.shuffle
+      ? (previewTrackIndex + 1 + Math.floor(Math.random() * (PREVIEW_TRACKS.length - 1))) %
+        PREVIEW_TRACKS.length
+      : (previewTrackIndex + 1) % PREVIEW_TRACKS.length;
+    setPreviewTrackIndex(nextIdx);
+    const next = PREVIEW_TRACKS[nextIdx];
+    setPreviewState((prev) => ({
+      ...prev,
+      track: next,
+      progressMs: 0,
+      isPlaying: true,
+      isLiked: Boolean(likedPreviewIds[next.id]),
+    }));
+  }, [isLiveMode, isNativeApp, likedPreviewIds, previewState.shuffle, previewTrackIndex, sendNativeCommand, sendWebCommand]);
+
+  const previousTrack = useCallback(() => {
+    if (isLiveMode) {
+      if (isNativeApp) {
+        void sendNativeCommand('/me/player/previous', 'POST');
+      } else {
+        void sendWebCommand('/api/spotify/previous', 'POST');
+      }
+      return;
+    }
+    if (previewState.progressMs > 3000) {
+      setPreviewState((prev) => ({ ...prev, progressMs: 0 }));
+      return;
+    }
+    const prevIdx = (previewTrackIndex - 1 + PREVIEW_TRACKS.length) % PREVIEW_TRACKS.length;
+    setPreviewTrackIndex(prevIdx);
+    const prevTrack = PREVIEW_TRACKS[prevIdx];
+    setPreviewState((prev) => ({
+      ...prev,
+      track: prevTrack,
+      progressMs: 0,
+      isPlaying: true,
+      isLiked: Boolean(likedPreviewIds[prevTrack.id]),
+    }));
+  }, [isLiveMode, isNativeApp, likedPreviewIds, previewState.progressMs, previewTrackIndex, sendNativeCommand, sendWebCommand]);
+
+  const seekTo = useCallback(
+    (positionMs: number) => {
+      const clamped = Math.max(0, Math.min(playback.track.durationMs, Math.round(positionMs)));
+      if (isLiveMode) {
+        setLiveState((prev) => (prev ? { ...prev, progressMs: clamped } : prev));
+        if (isNativeApp) {
+          void sendNativeCommand(`/me/player/seek?position_ms=${clamped}`, 'PUT');
+        } else {
+          void sendWebCommand('/api/spotify/seek', 'PUT', { positionMs: clamped });
+        }
+        return;
+      }
+      setPreviewState((prev) => ({ ...prev, progressMs: clamped }));
+    },
+    [isLiveMode, isNativeApp, playback.track.durationMs, sendNativeCommand, sendWebCommand]
+  );
+
+  const setVolume = useCallback(
+    (volumePercent: number) => {
+      const clamped = Math.max(0, Math.min(100, Math.round(volumePercent)));
+      if (isLiveMode) {
+        setLiveState((prev) => (prev ? { ...prev, volumePercent: clamped } : prev));
+        if (isNativeApp) {
+          void sendNativeCommand(`/me/player/volume?volume_percent=${clamped}`, 'PUT');
+        } else {
+          void sendWebCommand('/api/spotify/volume', 'PUT', { volumePercent: clamped });
+        }
+        return;
+      }
+      setPreviewState((prev) => ({ ...prev, volumePercent: clamped }));
+      setPreviewDevices((prev) =>
+        prev.map((d) => (d.isActive ? { ...d, volumePercent: clamped } : d))
+      );
+    },
+    [isLiveMode, isNativeApp, sendNativeCommand, sendWebCommand]
+  );
+
+  const adjustVolume = useCallback(
+    (delta: number) => {
+      setVolume(playback.volumePercent + delta);
+    },
+    [playback.volumePercent, setVolume]
+  );
+
+  const toggleLike = useCallback(() => {
+    const nextLiked = !playback.isLiked;
+    if (isLiveMode && liveState) {
+      setLiveState((prev) => (prev ? { ...prev, isLiked: nextLiked } : prev));
+      if (isNativeApp) {
+        void sendNativeCommand(
+          `/me/tracks?ids=${encodeURIComponent(liveState.track.id)}`,
+          nextLiked ? 'PUT' : 'DELETE'
+        );
+      } else {
+        void sendWebCommand('/api/spotify/like', 'PUT', {
+          trackId: liveState.track.id,
+          liked: nextLiked,
+        });
+      }
+      return;
+    }
+    setLikedPreviewIds((prev) => ({ ...prev, [previewState.track.id]: nextLiked }));
+    setPreviewState((prev) => ({ ...prev, isLiked: nextLiked }));
+  }, [isLiveMode, isNativeApp, liveState, playback.isLiked, previewState.track.id, sendNativeCommand, sendWebCommand]);
+
+  const toggleShuffle = useCallback(() => {
+    const nextShuffle = !playback.shuffle;
+    if (isLiveMode) {
+      setLiveState((prev) => (prev ? { ...prev, shuffle: nextShuffle } : prev));
+      if (isNativeApp) {
+        void sendNativeCommand(`/me/player/shuffle?state=${nextShuffle ? 'true' : 'false'}`, 'PUT');
+      } else {
+        void sendWebCommand('/api/spotify/shuffle', 'PUT', { state: nextShuffle });
+      }
+      return;
+    }
+    setPreviewState((prev) => ({ ...prev, shuffle: nextShuffle }));
+  }, [isLiveMode, isNativeApp, playback.shuffle, sendNativeCommand, sendWebCommand]);
+
+  const cycleRepeat = useCallback(() => {
+    const order: RepeatMode[] = ['off', 'context', 'track'];
+    const nextRepeat = order[(order.indexOf(playback.repeat) + 1) % order.length];
+    if (isLiveMode) {
+      setLiveState((prev) => (prev ? { ...prev, repeat: nextRepeat } : prev));
+      if (isNativeApp) {
+        void sendNativeCommand(`/me/player/repeat?state=${encodeURIComponent(nextRepeat)}`, 'PUT');
+      } else {
+        void sendWebCommand('/api/spotify/repeat', 'PUT', { state: nextRepeat });
+      }
+      return;
+    }
+    setPreviewState((prev) => ({ ...prev, repeat: nextRepeat }));
+  }, [isLiveMode, isNativeApp, playback.repeat, sendNativeCommand, sendWebCommand]);
+
+  const selectTrack = useCallback(
+    async (track: TrackItem, upcomingTracks?: TrackItem[]) => {
+      if (isLiveMode) {
+        const uris = [track.uri];
+        if (upcomingTracks && upcomingTracks.length > 0) {
+          for (const next of upcomingTracks) {
+            if (next.uri !== track.uri && uris.length < 25) {
+              uris.push(next.uri);
+            }
+          }
+        }
+
+        const preferredDevice =
+          liveDevices.find((d) => d.isActive) ||
+          liveDevices.find((d) => d.type.toLowerCase() === 'smartphone') ||
+          liveDevices[0];
+
+        if (isNativeApp) {
+          const tokens = nativeTokensRef.current;
+          if (!tokens) return;
+          try {
+            const res = await nativePlayTracks(tokens, uris, preferredDevice?.id);
+            if (res.tokens !== tokens) {
+              nativeTokensRef.current = res.tokens;
+              setNativeTokens(res.tokens);
+            }
+            const deviceLabel = res.targetDeviceName || preferredDevice?.name || 'Spotify';
+            showFeedback(`Playing on ${deviceLabel}`);
+            window.setTimeout(() => void fetchLiveState(), 350);
+          } catch (err) {
+            showFeedback(
+              err instanceof Error ? err.message : 'Open Spotify on your phone to start playback'
+            );
+          }
+          return;
+        }
+
+        try {
+          const res = await fetch('/api/spotify/play', {
+            method: 'PUT',
+            headers: authHeaders(),
+            body: JSON.stringify({
+              uris,
+              deviceId: preferredDevice?.id,
+            }),
+          });
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            targetDeviceName?: string | null;
+            error?: string;
+          };
+          if (!res.ok) {
+            showFeedback(data.error || 'Open Spotify on your phone to start playback');
+            return;
+          }
+          const deviceLabel = data.targetDeviceName || preferredDevice?.name || 'Spotify';
+          showFeedback(`Playing on ${deviceLabel}`);
+          window.setTimeout(() => void fetchLiveState(), 350);
+        } catch {
+          showFeedback('Network error reaching Spotify');
+        }
+        return;
+      }
+
+      const idx = PREVIEW_TRACKS.findIndex((t) => t.id === track.id);
+      if (idx >= 0) {
+        setPreviewTrackIndex(idx);
+      }
+      setPreviewState((prev) => ({
+        ...prev,
+        track,
+        progressMs: 0,
+        isPlaying: true,
+        isLiked: Boolean(likedPreviewIds[track.id]),
+      }));
+    },
+    [authHeaders, fetchLiveState, isLiveMode, isNativeApp, likedPreviewIds, liveDevices, showFeedback]
+  );
+
+  const transferDevice = useCallback(
+    (deviceId: string) => {
+      if (isLiveMode) {
+        setLiveDevices((prev) => prev.map((d) => ({ ...d, isActive: d.id === deviceId })));
+        if (isNativeApp) {
+          void sendNativeCommand('/me/player', 'PUT', { device_ids: [deviceId], play: true });
+        } else {
+          void sendWebCommand('/api/spotify/transfer', 'PUT', { deviceId });
+        }
+        return;
+      }
+      const selected = previewDevices.find((d) => d.id === deviceId) || null;
+      setPreviewDevices((prev) => prev.map((d) => ({ ...d, isActive: d.id === deviceId })));
+      if (selected) {
+        setPreviewState((prev) => ({
+          ...prev,
+          device: { ...selected, isActive: true },
+          volumePercent: selected.volumePercent,
+        }));
+      }
+    },
+    [isLiveMode, isNativeApp, previewDevices, sendNativeCommand, sendWebCommand]
+  );
+
+  return {
+    isNativeApp,
+    isInIframe,
+    authStatus,
+    isLiveMode,
+    isConnecting,
+    awaitingCallbackPaste,
+    isExchangingCode,
+    noActiveDevice,
+    feedback,
+    playback,
+    devices,
+    queue,
+    likedTracks,
+    likedTotal,
+    likedLoading,
+    likedLoadingMore,
+    likedHasMore,
+    searchResults,
+    searchLoading,
+    connectSpotify,
+    completeManualExchange,
+    disconnectSpotify,
+    togglePlay,
+    nextTrack,
+    previousTrack,
+    seekTo,
+    setVolume,
+    adjustVolume,
+    toggleLike,
+    toggleShuffle,
+    cycleRepeat,
+    selectTrack,
+    transferDevice,
+    refreshDevices,
+    refreshQueue,
+    refreshLikedTracks: () => fetchLikedTracks(false),
+    loadMoreLikedTracks: () => fetchLikedTracks(true),
+    searchTracks,
+    clearSearch,
+  };
+}
