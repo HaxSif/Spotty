@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Minimize2 } from 'lucide-react';
 import { WatchController } from './components/WatchController';
 import { useSpotifyController } from './hooks/useSpotifyController';
@@ -25,7 +25,13 @@ function useViewportMetrics() {
 
 export default function App() {
   const [aodMode, setAodMode] = useState(false);
-  const controller = useSpotifyController({ aodMode });
+  const [progressTickActive, setProgressTickActive] = useState(true);
+  const controller = useSpotifyController({
+    aodMode,
+    pauseProgressTick: !progressTickActive && !aodMode,
+  });
+  const controllerRef = useRef(controller);
+  controllerRef.current = controller;
   const { width, height } = useViewportMetrics();
 
   const [shape, setShape] = useState<DisplayShape>('round');
@@ -52,30 +58,31 @@ export default function App() {
       : 1;
   const scaledWatchPx = Math.round(466 * watchScale);
 
-  // Global keyboard shortcuts (skip on native touch-only watch to avoid extra listener churn)
+  // Global keyboard shortcuts (skip on native touch-only watch; stable listener via ref)
   useEffect(() => {
     if (controller.isNativeApp) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      const ctrl = controllerRef.current;
 
       if (e.code === 'Space') {
         e.preventDefault();
-        controller.togglePlay();
+        ctrl.togglePlay();
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        controller.nextTrack();
+        ctrl.nextTrack();
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        controller.previousTrack();
+        ctrl.previousTrack();
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        controller.adjustVolume(5);
+        ctrl.adjustVolume(5);
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
-        controller.adjustVolume(-5);
+        ctrl.adjustVolume(-5);
       } else if (e.key.toLowerCase() === 'l') {
-        controller.toggleLike();
+        ctrl.toggleLike();
       } else if (e.key.toLowerCase() === 'a') {
         setAodMode((prev) => !prev);
       }
@@ -83,7 +90,7 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [controller]);
+  }, [controller.isNativeApp]);
 
   // NATIVE 466×466 OR STANDALONE DIRECT MODE (Zero outer chrome, zero page scroll, pure AMOLED #000000)
   if (isStandalone) {
@@ -125,19 +132,26 @@ export default function App() {
               playback={controller.playback}
               devices={controller.devices}
               queue={controller.queue}
+              queueLoading={controller.queueLoading}
               likedTracks={controller.likedTracks}
+              likedStartOffset={controller.likedStartOffset}
               likedTotal={controller.likedTotal}
               likedLoading={controller.likedLoading}
               likedLoadingMore={controller.likedLoadingMore}
+              likedLoadingPrev={controller.likedLoadingPrev}
               likedHasMore={controller.likedHasMore}
+              likedHasPrev={controller.likedHasPrev}
               playlists={controller.playlists}
               playlistsLoading={controller.playlistsLoading}
               playlistsNeedsReconnect={controller.playlistsNeedsReconnect}
               playlistTracks={controller.playlistTracks}
+              playlistStartOffset={controller.playlistStartOffset}
               playlistTotal={controller.playlistTotal}
               playlistTracksLoading={controller.playlistTracksLoading}
               playlistTracksLoadingMore={controller.playlistTracksLoadingMore}
+              playlistTracksLoadingPrev={controller.playlistTracksLoadingPrev}
               playlistHasMore={controller.playlistHasMore}
+              playlistHasPrev={controller.playlistHasPrev}
               searchResults={controller.searchResults}
               searchLoading={controller.searchLoading}
               searchError={controller.searchError}
@@ -157,6 +171,7 @@ export default function App() {
               showSafeZone={showSafeZone}
               onEnterAod={handleEnterAod}
               onExitAod={handleExitAod}
+              onProgressVisibilityChange={setProgressTickActive}
               onTogglePlay={controller.togglePlay}
               onNext={controller.nextTrack}
               onPrevious={controller.previousTrack}
@@ -168,6 +183,10 @@ export default function App() {
               onCycleRepeat={controller.cycleRepeat}
               onSelectTrack={controller.selectTrack}
               onTransferDevice={controller.transferDevice}
+              customClientId={controller.customClientId}
+              hasDefaultClientId={controller.hasDefaultClientId}
+              onSaveCustomClientId={controller.saveCustomClientId}
+              onResetCustomClientId={controller.resetCustomClientId}
               onConnectSpotify={controller.connectSpotify}
               onDisconnectSpotify={controller.disconnectSpotify}
               onRefreshBtDevices={controller.refreshBtDevices}
@@ -177,9 +196,11 @@ export default function App() {
               onRefreshQueue={controller.refreshQueue}
               onRefreshLiked={controller.refreshLikedTracks}
               onLoadMoreLiked={controller.loadMoreLikedTracks}
+              onLoadPreviousLiked={controller.loadPreviousLikedTracks}
               onRefreshPlaylists={controller.refreshPlaylists}
               onOpenPlaylist={controller.openPlaylist}
               onLoadMorePlaylistTracks={controller.loadMorePlaylistTracks}
+              onLoadPreviousPlaylistTracks={controller.loadPreviousPlaylistTracks}
               onSearchTracks={controller.searchTracks}
               onClearSearch={controller.clearSearch}
             />
@@ -212,6 +233,7 @@ export default function App() {
         showSafeZone={showSafeZone}
         setShowSafeZone={setShowSafeZone}
         onEnterStandalone={handleEnterStandalone}
+        onProgressVisibilityChange={setProgressTickActive}
       />
     </Suspense>
   );

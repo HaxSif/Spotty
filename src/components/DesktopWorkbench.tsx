@@ -15,6 +15,7 @@ interface DesktopWorkbenchProps {
   showSafeZone: boolean;
   setShowSafeZone: React.Dispatch<React.SetStateAction<boolean>>;
   onEnterStandalone: () => void;
+  onProgressVisibilityChange?: (visible: boolean) => void;
 }
 
 export default function DesktopWorkbench({
@@ -26,6 +27,7 @@ export default function DesktopWorkbench({
   showSafeZone,
   setShowSafeZone,
   onEnterStandalone,
+  onProgressVisibilityChange,
 }: DesktopWorkbenchProps) {
   const [copiedField, setCopiedField] = useState<'redirect' | 'standalone' | null>(null);
   const [callbackInput, setCallbackInput] = useState('');
@@ -142,19 +144,26 @@ export default function DesktopWorkbench({
                   playback={controller.playback}
                   devices={controller.devices}
                   queue={controller.queue}
+                  queueLoading={controller.queueLoading}
                   likedTracks={controller.likedTracks}
+                  likedStartOffset={controller.likedStartOffset}
                   likedTotal={controller.likedTotal}
                   likedLoading={controller.likedLoading}
                   likedLoadingMore={controller.likedLoadingMore}
+                  likedLoadingPrev={controller.likedLoadingPrev}
                   likedHasMore={controller.likedHasMore}
+                  likedHasPrev={controller.likedHasPrev}
                   playlists={controller.playlists}
                   playlistsLoading={controller.playlistsLoading}
                   playlistsNeedsReconnect={controller.playlistsNeedsReconnect}
                   playlistTracks={controller.playlistTracks}
+                  playlistStartOffset={controller.playlistStartOffset}
                   playlistTotal={controller.playlistTotal}
                   playlistTracksLoading={controller.playlistTracksLoading}
                   playlistTracksLoadingMore={controller.playlistTracksLoadingMore}
+                  playlistTracksLoadingPrev={controller.playlistTracksLoadingPrev}
                   playlistHasMore={controller.playlistHasMore}
+                  playlistHasPrev={controller.playlistHasPrev}
                   searchResults={controller.searchResults}
                   searchLoading={controller.searchLoading}
                   searchError={controller.searchError}
@@ -174,6 +183,7 @@ export default function DesktopWorkbench({
                   showSafeZone={showSafeZone}
                   onEnterAod={() => setAodMode(true)}
                   onExitAod={() => setAodMode(false)}
+                  onProgressVisibilityChange={onProgressVisibilityChange}
                   onTogglePlay={controller.togglePlay}
                   onNext={controller.nextTrack}
                   onPrevious={controller.previousTrack}
@@ -185,6 +195,10 @@ export default function DesktopWorkbench({
                   onCycleRepeat={controller.cycleRepeat}
                   onSelectTrack={controller.selectTrack}
                   onTransferDevice={controller.transferDevice}
+                  customClientId={controller.customClientId}
+                  hasDefaultClientId={controller.hasDefaultClientId}
+                  onSaveCustomClientId={controller.saveCustomClientId}
+                  onResetCustomClientId={controller.resetCustomClientId}
                   onConnectSpotify={controller.connectSpotify}
                   onDisconnectSpotify={controller.disconnectSpotify}
                   onRefreshBtDevices={controller.refreshBtDevices}
@@ -194,9 +208,11 @@ export default function DesktopWorkbench({
                   onRefreshQueue={controller.refreshQueue}
                   onRefreshLiked={controller.refreshLikedTracks}
                   onLoadMoreLiked={controller.loadMoreLikedTracks}
+                  onLoadPreviousLiked={controller.loadPreviousLikedTracks}
                   onRefreshPlaylists={controller.refreshPlaylists}
                   onOpenPlaylist={controller.openPlaylist}
                   onLoadMorePlaylistTracks={controller.loadMorePlaylistTracks}
+                  onLoadPreviousPlaylistTracks={controller.loadPreviousPlaylistTracks}
                   onSearchTracks={controller.searchTracks}
                   onClearSearch={controller.clearSearch}
                 />

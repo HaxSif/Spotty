@@ -13,6 +13,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -25,7 +26,9 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Base64;
@@ -60,6 +63,9 @@ public class BluetoothBridgeService extends Service {
     private static final String CHANNEL_ID = "pulse466_bridge_channel";
     private static final int NOTIF_ID = 4661;
     private static final int MAX_HTTP_BODY_BYTES = 262144; // 256 KB cap
+    public static final String ACTION_STOP_BRIDGE = "com.pulse466.companion.ACTION_STOP_BRIDGE";
+    public static final String PREFS_NAME = "spotty_companion_prefs";
+    public static final String KEY_CUSTOM_CLIENT_ID = "custom_spotify_client_id";
 
     public interface StatusListener {
         void onStatusUpdated();
@@ -78,7 +84,9 @@ public class BluetoothBridgeService extends Service {
     private final ExecutorService proxyExecutor = Executors.newCachedThreadPool();
     private final ExecutorService imageExecutor = Executors.newFixedThreadPool(2);
     private final ScheduledExecutorService syncScheduler = Executors.newSingleThreadScheduledExecutor();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Object writeLock = new Object();
+    private final Object mediaLock = new Object();
     private final LruCache<String, String> imageCache = new LruCache<>(64);
 
     private volatile BluetoothServerSocket serverSocket = null;
@@ -90,6 +98,37 @@ public class BluetoothBridgeService extends Service {
 
     private AudioManager audioManager;
     private BroadcastReceiver volumeReceiver;
+    private MediaSessionManager mediaSessionManager;
+    private MediaSessionManager.OnActiveSessionsChangedListener activeSessionsListener;
+    private volatile boolean sessionsListenerRegistered = false;
+    private MediaController trackedController = null;
+    private final Runnable debouncedMediaPush = () -> {
+        lastPushedSignature = "";
+        if (clientOutput != null) {
+            proxyExecutor.execute(() -> pushStateNow(false));
+        } else {
+            refreshIdleTrackLabel();
+        }
+    };
+    private final MediaController.Callback mediaCallback = new MediaController.Callback() {
+        @Override
+        public void onMetadataChanged(MediaMetadata metadata) {
+            scheduleImmediateMediaPush();
+        }
+
+        @Override
+        public void onPlaybackStateChanged(PlaybackState state) {
+            scheduleImmediateMediaPush();
+        }
+
+        @Override
+        public void onSessionDestroyed() {
+            mainHandler.post(() -> {
+                bindPreferredController(null);
+                scheduleImmediateMediaPush();
+            });
+        }
+    };
 
     public static void setStatusListener(StatusListener listener) {
         statusListener = listener;
@@ -118,8 +157,51 @@ public class BluetoothBridgeService extends Service {
     public static void notifyMediaSessionChanged() {
         BluetoothBridgeService svc = instance;
         if (svc != null) {
-            svc.pushStateNow(false);
+            svc.mainHandler.post(() -> {
+                svc.ensureMediaSessionListener();
+                svc.scheduleImmediateMediaPush();
+            });
         }
+    }
+
+    public static String getSavedCustomClientId(Context ctx) {
+        if (ctx == null) return "";
+        try {
+            SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            String val = prefs.getString(KEY_CUSTOM_CLIENT_ID, "");
+            return val != null ? val.trim() : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    public static void saveCustomClientId(Context ctx, String clientId) {
+        if (ctx == null) return;
+        String cleaned = clientId != null ? clientId.trim() : "";
+        SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        if (cleaned.isEmpty()) {
+            prefs.edit().remove(KEY_CUSTOM_CLIENT_ID).apply();
+        } else {
+            prefs.edit().putString(KEY_CUSTOM_CLIENT_ID, cleaned).apply();
+        }
+        pushCustomClientIdToWatch(cleaned, true);
+    }
+
+    public static void pushCustomClientIdToWatch(String clientId, boolean explicit) {
+        BluetoothBridgeService svc = instance;
+        if (svc == null || svc.clientOutput == null) return;
+        final String cleaned = clientId != null ? clientId.trim() : "";
+        svc.proxyExecutor.execute(() -> {
+            try {
+                JSONObject cfg = new JSONObject();
+                cfg.put("type", "config");
+                cfg.put("customClientId", cleaned);
+                cfg.put("explicit", explicit);
+                svc.writeJsonLine(cfg);
+            } catch (Exception ex) {
+                Log.d(TAG, "Unable to push custom Client ID to watch: " + ex.getMessage());
+            }
+        });
     }
 
     @Override
@@ -127,13 +209,21 @@ public class BluetoothBridgeService extends Service {
         super.onCreate();
         instance = this;
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        mediaSessionManager = (MediaSessionManager) getSystemService(Context.MEDIA_SESSION_SERVICE);
         lastVolumePercent = readMediaVolumePercent();
         createNotificationChannel();
         registerVolumeReceiver();
+        ensureMediaSessionListener();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP_BRIDGE.equals(intent.getAction())) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
         Notification notification = buildNotification("Listening for Spotty Watch...");
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
@@ -141,17 +231,20 @@ public class BluetoothBridgeService extends Service {
             startForeground(NOTIF_ID, notification);
         }
 
+        ensureMediaSessionListener();
+
         if (!running) {
             running = true;
             notifyUi();
             startServerLoop();
+            // Lightweight 20s drift/connectivity heartbeat (track & play/pause updates arrive instantly via MediaController.Callback)
             syncScheduler.scheduleWithFixedDelay(() -> {
                 if (clientOutput != null) {
                     pushStateNow(false);
                 }
-            }, 3, 3, TimeUnit.SECONDS);
+            }, 20, 20, TimeUnit.SECONDS);
         }
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     @Override
@@ -159,6 +252,8 @@ public class BluetoothBridgeService extends Service {
         running = false;
         connectedWatchName = null;
         instance = null;
+        mainHandler.removeCallbacksAndMessages(null);
+        unregisterMediaSessionListener();
         if (volumeReceiver != null) {
             try {
                 unregisterReceiver(volumeReceiver);
@@ -199,22 +294,26 @@ public class BluetoothBridgeService extends Service {
 
     private Notification buildNotification(String subtitle) {
         Intent openIntent = new Intent(this, MainActivity.class);
-        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            piFlags |= PendingIntent.FLAG_IMMUTABLE;
-        }
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
         PendingIntent contentIntent = PendingIntent.getActivity(this, 0, openIntent, piFlags);
 
-        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                ? new Notification.Builder(this, CHANNEL_ID)
-                : new Notification.Builder(this);
+        Intent stopIntent = new Intent(this, BluetoothBridgeService.class);
+        stopIntent.setAction(ACTION_STOP_BRIDGE);
+        PendingIntent stopPendingIntent = PendingIntent.getService(this, 1, stopIntent, piFlags);
 
-        return builder
+        Notification.Action stopAction = new Notification.Action.Builder(
+                null,
+                "Stop Bridge",
+                stopPendingIntent
+        ).build();
+
+        return new Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("Spotty Companion")
                 .setContentText(subtitle)
                 .setSmallIcon(R.drawable.ic_pulse_companion)
                 .setOngoing(true)
                 .setContentIntent(contentIntent)
+                .addAction(stopAction)
                 .build();
     }
 
@@ -232,7 +331,7 @@ public class BluetoothBridgeService extends Service {
                 lastVolumePercent = readMediaVolumePercent();
                 notifyUi();
                 if (clientOutput != null) {
-                    pushStateNow(false);
+                    proxyExecutor.execute(() -> pushStateNow(false));
                 }
             }
         };
@@ -242,6 +341,115 @@ public class BluetoothBridgeService extends Service {
         } else {
             registerReceiver(volumeReceiver, filter);
         }
+    }
+
+    private void scheduleImmediateMediaPush() {
+        mainHandler.removeCallbacks(debouncedMediaPush);
+        mainHandler.postDelayed(debouncedMediaPush, 60);
+    }
+
+    private void refreshIdleTrackLabel() {
+        MediaController mc = getActiveMediaController();
+        if (mc == null) return;
+        MediaMetadata meta = mc.getMetadata();
+        if (meta == null) return;
+        String rawTitle = meta.getString(MediaMetadata.METADATA_KEY_TITLE);
+        String rawArtist = meta.getString(MediaMetadata.METADATA_KEY_ARTIST);
+        if (rawTitle != null && !rawTitle.isEmpty()) {
+            lastTrackLabel = (rawArtist != null && !rawArtist.isEmpty())
+                    ? rawTitle + " · " + rawArtist
+                    : rawTitle;
+            notifyUi();
+        }
+    }
+
+    private MediaController pickPreferredController(List<MediaController> controllers) {
+        if (controllers == null || controllers.isEmpty()) return null;
+        MediaController spotify = null;
+        MediaController playing = null;
+        for (MediaController mc : controllers) {
+            String pkg = mc.getPackageName();
+            PlaybackState ps = mc.getPlaybackState();
+            boolean isPlayingNow = ps != null && ps.getState() == PlaybackState.STATE_PLAYING;
+            if ("com.spotify.music".equals(pkg)) {
+                spotify = mc;
+                if (isPlayingNow) return mc;
+            }
+            if (isPlayingNow && playing == null) {
+                playing = mc;
+            }
+        }
+        if (spotify != null) return spotify;
+        if (playing != null) return playing;
+        return controllers.get(0);
+    }
+
+    private void bindPreferredController(List<MediaController> controllers) {
+        synchronized (mediaLock) {
+            MediaController next = controllers != null
+                    ? pickPreferredController(controllers)
+                    : getActiveMediaController();
+            if (trackedController == next) {
+                return;
+            }
+            if (trackedController != null) {
+                try {
+                    trackedController.unregisterCallback(mediaCallback);
+                } catch (Exception ignored) {
+                }
+            }
+            trackedController = next;
+            if (trackedController != null) {
+                try {
+                    trackedController.registerCallback(mediaCallback, mainHandler);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void ensureMediaSessionListener() {
+        if (mediaSessionManager == null) return;
+        try {
+            ComponentName listenerComp = new ComponentName(this, PulseMediaListenerService.class);
+            if (!sessionsListenerRegistered) {
+                activeSessionsListener = controllers -> {
+                    bindPreferredController(controllers);
+                    scheduleImmediateMediaPush();
+                };
+                mediaSessionManager.addOnActiveSessionsChangedListener(
+                        activeSessionsListener,
+                        listenerComp,
+                        mainHandler
+                );
+                sessionsListenerRegistered = true;
+            }
+            bindPreferredController(mediaSessionManager.getActiveSessions(listenerComp));
+        } catch (SecurityException ignored) {
+            // Notification listener permission not yet granted; will bind once user enables it
+        } catch (Exception ex) {
+            Log.w(TAG, "Unable to attach MediaSession listener", ex);
+        }
+    }
+
+    private void unregisterMediaSessionListener() {
+        synchronized (mediaLock) {
+            if (trackedController != null) {
+                try {
+                    trackedController.unregisterCallback(mediaCallback);
+                } catch (Exception ignored) {
+                }
+                trackedController = null;
+            }
+        }
+        if (sessionsListenerRegistered && mediaSessionManager != null && activeSessionsListener != null) {
+            try {
+                mediaSessionManager.removeOnActiveSessionsChangedListener(activeSessionsListener);
+            } catch (Exception ignored) {
+            }
+        }
+        sessionsListenerRegistered = false;
+        activeSessionsListener = null;
     }
 
     private void startServerLoop() {
@@ -300,6 +508,7 @@ public class BluetoothBridgeService extends Service {
 
         try {
             clientOutput = socket.getOutputStream();
+            mainHandler.post(this::ensureMediaSessionListener);
             pushStateNow(true);
 
             try (BufferedReader reader = new BufferedReader(
@@ -563,29 +772,13 @@ public class BluetoothBridgeService extends Service {
 
     private MediaController getActiveMediaController() {
         try {
-            MediaSessionManager msm = (MediaSessionManager) getSystemService(Context.MEDIA_SESSION_SERVICE);
-            if (msm == null) return null;
-            ComponentName listener = new ComponentName(this, PulseMediaListenerService.class);
-            List<MediaController> controllers = msm.getActiveSessions(listener);
-            if (controllers == null || controllers.isEmpty()) return null;
-
-            MediaController spotify = null;
-            MediaController playing = null;
-            for (MediaController mc : controllers) {
-                String pkg = mc.getPackageName();
-                PlaybackState ps = mc.getPlaybackState();
-                boolean isPlayingNow = ps != null && ps.getState() == PlaybackState.STATE_PLAYING;
-                if ("com.spotify.music".equals(pkg)) {
-                    spotify = mc;
-                    if (isPlayingNow) return mc;
-                }
-                if (isPlayingNow && playing == null) {
-                    playing = mc;
-                }
+            if (mediaSessionManager == null) {
+                mediaSessionManager = (MediaSessionManager) getSystemService(Context.MEDIA_SESSION_SERVICE);
             }
-            if (spotify != null) return spotify;
-            if (playing != null) return playing;
-            return controllers.get(0);
+            if (mediaSessionManager == null) return null;
+            ComponentName listener = new ComponentName(this, PulseMediaListenerService.class);
+            List<MediaController> controllers = mediaSessionManager.getActiveSessions(listener);
+            return pickPreferredController(controllers);
         } catch (SecurityException ex) {
             return null;
         }
@@ -658,7 +851,23 @@ public class BluetoothBridgeService extends Service {
     }
 
     private void adjustMediaVolumePercent(int delta) {
-        setMediaVolumePercent(readMediaVolumePercent() + delta);
+        if (audioManager == null || delta == 0) return;
+        int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+        if (max <= 0) return;
+        int cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+        int curPct = Math.round((cur * 100f) / max);
+        int desiredPct = Math.max(0, Math.min(100, curPct + delta));
+        int targetIndex = Math.round((desiredPct / 100f) * max);
+        // Guarantee at least ±1 hardware step on coarser 10-15 step Android phones
+        if (delta > 0 && targetIndex <= cur && cur < max) {
+            targetIndex = cur + 1;
+        } else if (delta < 0 && targetIndex >= cur && cur > 0) {
+            targetIndex = cur - 1;
+        }
+        targetIndex = Math.max(0, Math.min(max, targetIndex));
+        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetIndex, 0);
+        lastVolumePercent = readMediaVolumePercent();
+        notifyUi();
     }
 
     private boolean isPhoneOnline() {
@@ -682,7 +891,7 @@ public class BluetoothBridgeService extends Service {
             }
         } catch (Exception ignored) {
         }
-        return Build.MODEL != null && !Build.MODEL.trim().isEmpty() ? Build.MODEL : "Galaxy Phone";
+        return Build.MODEL != null && !Build.MODEL.trim().isEmpty() ? Build.MODEL : "Android Phone";
     }
 
     private void pushStateNow(boolean forceArtwork) {
@@ -753,6 +962,12 @@ public class BluetoothBridgeService extends Service {
             state.put("album", album);
             state.put("durationMs", Math.max(0, durationMs));
             state.put("progressMs", Math.max(0, progressMs));
+            if (forceArtwork) {
+                String savedClientId = getSavedCustomClientId(this);
+                if (!savedClientId.isEmpty()) {
+                    state.put("customClientId", savedClientId);
+                }
+            }
 
             if (hasMediaSession) {
                 lastTrackLabel = !title.isEmpty()

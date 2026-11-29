@@ -2,6 +2,8 @@ package com.pulse466.companion;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -12,13 +14,19 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
+import android.os.Process;
 import android.provider.Settings;
+import android.text.InputType;
 import android.view.Gravity;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -34,6 +42,8 @@ public class MainActivity extends Activity {
     private Button mediaPermBtn;
     private Button batteryBtn;
     private Button toggleBridgeBtn;
+    private EditText clientIdInput;
+    private TextView clientIdStatusText;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -100,7 +110,7 @@ public class MainActivity extends Activity {
         root.addView(header);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("Offline Bluetooth media, Galaxy S25 volume & Spotify bridge for your 466×466 watch.");
+        subtitle.setText("Offline Bluetooth media, phone volume & Spotify bridge for your 466×466 watch.");
         subtitle.setTextColor(Color.parseColor("#9AA2AE"));
         subtitle.setTextSize(14);
         subtitle.setPadding(0, dp(6), 0, dp(20));
@@ -156,8 +166,18 @@ public class MainActivity extends Activity {
         });
         root.addView(toggleBridgeBtn);
 
+        // Kill App Completely Button (stops bridge, removes from Recents, terminates process)
+        Button killAppBtn = createActionButton("Kill App Completely (Save Battery)", Color.parseColor("#2A1418"), Color.parseColor("#FCA5A5"));
+        killAppBtn.setBackground(roundedBox(Color.parseColor("#2A1418"), Color.parseColor("#7F1D1D"), 14));
+        LinearLayout.LayoutParams killParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        killParams.topMargin = dp(10);
+        killAppBtn.setLayoutParams(killParams);
+        killAppBtn.setOnClickListener(v -> killCompanionCompletely());
+        root.addView(killAppBtn);
+
         TextView stepsTitle = new TextView(this);
-        stepsTitle.setText("One-Time Galaxy S25 Setup");
+        stepsTitle.setText("One-Time Android Setup");
         stepsTitle.setTextColor(Color.WHITE);
         stepsTitle.setTextSize(16);
         stepsTitle.setTypeface(Typeface.DEFAULT_BOLD);
@@ -178,8 +198,119 @@ public class MainActivity extends Activity {
         batteryBtn.setOnClickListener(v -> openBatteryOptimizationSettings());
         root.addView(batteryBtn);
 
+        // Optional Own Spotify Credentials Card (syncs PKCE Client ID to Watch over Bluetooth)
+        TextView credTitle = new TextView(this);
+        credTitle.setText("Spotify Credentials (Optional)");
+        credTitle.setTextColor(Color.WHITE);
+        credTitle.setTextSize(16);
+        credTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        credTitle.setPadding(0, dp(22), 0, dp(10));
+        root.addView(credTitle);
+
+        LinearLayout credCard = new LinearLayout(this);
+        credCard.setOrientation(LinearLayout.VERTICAL);
+        credCard.setBackground(roundedBox(Color.parseColor("#14171D"), Color.parseColor("#262B35"), 18));
+        credCard.setPadding(dp(16), dp(16), dp(16), dp(16));
+        root.addView(credCard);
+
+        TextView credDesc = new TextView(this);
+        credDesc.setText("Use your own Spotify Developer Client ID instead of the built-in default (PKCE — no client secret needed). Add this Redirect URI in your Spotify Dashboard:");
+        credDesc.setTextColor(Color.parseColor("#9AA2AE"));
+        credDesc.setTextSize(13);
+        credDesc.setPadding(0, 0, 0, dp(10));
+        credCard.addView(credDesc);
+
+        Button copyRedirectBtn = new Button(this);
+        copyRedirectBtn.setAllCaps(false);
+        copyRedirectBtn.setText("Redirect URI: pulse466://callback  (Tap to Copy)");
+        copyRedirectBtn.setTextSize(12);
+        copyRedirectBtn.setTypeface(Typeface.MONOSPACE);
+        copyRedirectBtn.setTextColor(Color.parseColor("#1DB954"));
+        copyRedirectBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        copyRedirectBtn.setPadding(dp(12), dp(10), dp(12), dp(10));
+        copyRedirectBtn.setBackground(roundedBox(Color.parseColor("#0D1210"), Color.parseColor("#1DB954"), 12));
+        copyRedirectBtn.setOnClickListener(v -> {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("Spotify Redirect URI", "pulse466://callback"));
+                Toast.makeText(this, "Copied pulse466://callback", Toast.LENGTH_SHORT).show();
+            }
+        });
+        LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        copyParams.bottomMargin = dp(12);
+        copyRedirectBtn.setLayoutParams(copyParams);
+        credCard.addView(copyRedirectBtn);
+
+        clientIdInput = new EditText(this);
+        clientIdInput.setHint("Paste your 32-char Spotify Client ID");
+        clientIdInput.setHintTextColor(Color.parseColor("#6E7785"));
+        clientIdInput.setTextColor(Color.WHITE);
+        clientIdInput.setTextSize(14);
+        clientIdInput.setTypeface(Typeface.MONOSPACE);
+        clientIdInput.setSingleLine(true);
+        clientIdInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        clientIdInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        clientIdInput.setBackground(roundedBox(Color.parseColor("#0D1015"), Color.parseColor("#2A303C"), 12));
+        clientIdInput.setText(BluetoothBridgeService.getSavedCustomClientId(this));
+        LinearLayout.LayoutParams inputParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        inputParams.bottomMargin = dp(10);
+        clientIdInput.setLayoutParams(inputParams);
+        credCard.addView(clientIdInput);
+
+        clientIdStatusText = new TextView(this);
+        clientIdStatusText.setTextSize(12);
+        clientIdStatusText.setPadding(0, 0, 0, dp(12));
+        credCard.addView(clientIdStatusText);
+
+        LinearLayout credBtnRow = new LinearLayout(this);
+        credBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        credCard.addView(credBtnRow);
+
+        Button saveClientBtn = createActionButton("Save & Sync", Color.parseColor("#1DB954"), Color.BLACK);
+        LinearLayout.LayoutParams saveLp = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        saveLp.rightMargin = dp(8);
+        saveClientBtn.setLayoutParams(saveLp);
+        saveClientBtn.setOnClickListener(v -> {
+            String raw = clientIdInput.getText() != null ? clientIdInput.getText().toString().trim() : "";
+            String cleaned = raw.replaceAll("\\s+", "");
+            if (cleaned.isEmpty()) {
+                BluetoothBridgeService.saveCustomClientId(this, "");
+                refreshUi();
+                Toast.makeText(this, "Reset to default Spotify credentials", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (!cleaned.matches("^[a-zA-Z0-9_-]{16,64}$")) {
+                Toast.makeText(this, "Enter a valid Spotify Client ID (16–64 letters/numbers)", Toast.LENGTH_LONG).show();
+                return;
+            }
+            clientIdInput.setText(cleaned);
+            BluetoothBridgeService.saveCustomClientId(this, cleaned);
+            refreshUi();
+            boolean watchLinked = BluetoothBridgeService.getConnectedWatchName() != null;
+            Toast.makeText(
+                    this,
+                    watchLinked ? "Saved & synced to Spotty Watch!" : "Saved! Will sync when Watch connects.",
+                    Toast.LENGTH_SHORT
+            ).show();
+        });
+        credBtnRow.addView(saveClientBtn);
+
+        Button resetClientBtn = createActionButton("Use Default", Color.parseColor("#232833"), Color.WHITE);
+        resetClientBtn.setBackground(roundedBox(Color.parseColor("#232833"), Color.parseColor("#38404F"), 14));
+        LinearLayout.LayoutParams resetLp = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        resetClientBtn.setLayoutParams(resetLp);
+        resetClientBtn.setOnClickListener(v -> {
+            clientIdInput.setText("");
+            BluetoothBridgeService.saveCustomClientId(this, "");
+            refreshUi();
+            Toast.makeText(this, "Switched back to default app credentials", Toast.LENGTH_SHORT).show();
+        });
+        credBtnRow.addView(resetClientBtn);
+
         TextView hint = new TextView(this);
-        hint.setText("How to connect:\n1. Pair your smartwatch with this phone in Android Bluetooth settings.\n2. Complete the 3 steps above and leave the bridge running.\n3. On Spotty Watch, open Output & Modes → Phone Bluetooth → tap your Galaxy S25.");
+        hint.setText("How to connect:\n1. Pair your smartwatch with this phone in Android Bluetooth settings.\n2. Complete the 3 steps above and leave the bridge running.\n3. On Spotty Watch, open Output & Modes → Phone Bluetooth → tap your Android phone.");
         hint.setTextColor(Color.parseColor("#8E96A4"));
         hint.setTextSize(13);
         hint.setPadding(0, dp(22), 0, dp(12));
@@ -273,6 +404,20 @@ public class MainActivity extends Activity {
         refreshUi();
     }
 
+    private void killCompanionCompletely() {
+        BluetoothBridgeService.setStatusListener(null);
+        try {
+            stopService(new Intent(this, BluetoothBridgeService.class));
+        } catch (Exception ignored) {
+        }
+        Toast.makeText(this, "Spotty Companion stopped", Toast.LENGTH_SHORT).show();
+        finishAndRemoveTask();
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            Process.killProcess(Process.myPid());
+            System.exit(0);
+        }, 160);
+    }
+
     private void refreshUi() {
         boolean running = BluetoothBridgeService.isRunning();
         String watchName = BluetoothBridgeService.getConnectedWatchName();
@@ -313,7 +458,21 @@ public class MainActivity extends Activity {
         mediaPermBtn.setTextColor(mediaOk ? Color.parseColor("#1DB954") : Color.WHITE);
 
         boolean batOk = isBatteryUnrestricted();
-        batteryBtn.setText((batOk ? "✓ " : "3. ") + "Samsung Background Battery" + (batOk ? " (Unrestricted)" : " — Tap to Allow"));
+        batteryBtn.setText((batOk ? "✓ " : "3. ") + "Unrestricted Background Battery" + (batOk ? " (Unrestricted)" : " — Tap to Allow"));
         batteryBtn.setTextColor(batOk ? Color.parseColor("#1DB954") : Color.WHITE);
+
+        if (clientIdStatusText != null) {
+            String savedId = BluetoothBridgeService.getSavedCustomClientId(this);
+            if (savedId.isEmpty()) {
+                clientIdStatusText.setText("Active mode: Default built-in Spotify app");
+                clientIdStatusText.setTextColor(Color.parseColor("#9AA2AE"));
+            } else {
+                String preview = savedId.length() > 10
+                        ? savedId.substring(0, 6) + "…" + savedId.substring(savedId.length() - 4)
+                        : savedId;
+                clientIdStatusText.setText("Active mode: Custom Client ID (" + preview + ")");
+                clientIdStatusText.setTextColor(Color.parseColor("#1DB954"));
+            }
+        }
     }
 }

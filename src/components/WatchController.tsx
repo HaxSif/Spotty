@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { App as CapacitorApp } from '@capacitor/app';
 import {
   Battery,
@@ -10,6 +10,7 @@ import {
   Clock,
   Delete,
   Heart,
+  KeyRound,
   Keyboard,
   Laptop,
   ListMusic,
@@ -41,35 +42,46 @@ import type {
   PlaybackState,
   PlaylistSummary,
   TrackItem,
+  TrackPlaySource,
   WatchScreen,
 } from '../types';
 import {
+  btAddHardwareVolumeListener,
   clearPendingNormalImageQueue,
   setDeviceAodKeepAwake,
+  setDeviceRotaryVolumeActive,
   subscribeDeviceBattery,
   triggerWatchHaptic,
   type DeviceBatteryStatus,
 } from '../lib/pulseBluetooth';
 import { AlbumArt } from './AlbumArt';
 import { SplashOverlay } from './SplashOverlay';
+import { TrackListView } from './TrackListView';
 
 interface WatchControllerProps {
   playback: PlaybackState;
   devices: PlaybackDevice[];
   queue: TrackItem[];
+  queueLoading: boolean;
   likedTracks: TrackItem[];
+  likedStartOffset: number;
   likedTotal: number;
   likedLoading: boolean;
   likedLoadingMore: boolean;
+  likedLoadingPrev: boolean;
   likedHasMore: boolean;
+  likedHasPrev: boolean;
   playlists: PlaylistSummary[];
   playlistsLoading: boolean;
   playlistsNeedsReconnect: boolean;
   playlistTracks: TrackItem[];
+  playlistStartOffset: number;
   playlistTotal: number;
   playlistTracksLoading: boolean;
   playlistTracksLoadingMore: boolean;
+  playlistTracksLoadingPrev: boolean;
   playlistHasMore: boolean;
+  playlistHasPrev: boolean;
   searchResults: TrackItem[];
   searchLoading: boolean;
   searchError: string | null;
@@ -89,6 +101,7 @@ interface WatchControllerProps {
   showSafeZone: boolean;
   onEnterAod: () => void;
   onExitAod: () => void;
+  onProgressVisibilityChange?: (visible: boolean) => void;
   onTogglePlay: () => void;
   onNext: () => void;
   onPrevious: () => void;
@@ -98,20 +111,31 @@ interface WatchControllerProps {
   onToggleLike?: () => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
-  onSelectTrack: (track: TrackItem, upcomingTracks?: TrackItem[], contextUri?: string) => void;
+  onSelectTrack: (
+    track: TrackItem,
+    upcomingTracks?: TrackItem[],
+    contextUri?: string,
+    source?: TrackPlaySource
+  ) => void;
   onTransferDevice: (deviceId: string) => void;
+  customClientId: string;
+  hasDefaultClientId: boolean;
+  onSaveCustomClientId: (clientId: string) => boolean;
+  onResetCustomClientId: () => void;
   onConnectSpotify: () => void;
   onDisconnectSpotify: () => void;
   onRefreshBtDevices: () => void;
   onConnectBtDevice: (address?: string) => void;
   onDisconnectBt: () => void;
   onRefreshDevices: () => void;
-  onRefreshQueue: () => void;
-  onRefreshLiked: () => void;
+  onRefreshQueue: (force?: boolean) => void;
+  onRefreshLiked: (force?: boolean) => void;
   onLoadMoreLiked: () => void;
-  onRefreshPlaylists: () => void;
-  onOpenPlaylist: (playlistId: string) => void;
+  onLoadPreviousLiked: () => void;
+  onRefreshPlaylists: (force?: boolean) => void;
+  onOpenPlaylist: (playlistId: string, force?: boolean) => void;
   onLoadMorePlaylistTracks: (playlistId: string) => void;
+  onLoadPreviousPlaylistTracks: (playlistId: string) => void;
   onSearchTracks: (query: string) => void;
   onClearSearch: () => void;
 }
@@ -166,7 +190,12 @@ const AOD_BRIGHTNESS_KEY = 'spotty_aod_brightness_v1';
 const AUTO_AOD_KEY = 'spotty_auto_aod_v1';
 
 type AutoAodOption = 0 | 30 | 60;
-type PlayingOrigin = 'liked' | { type: 'playlist'; playlist: PlaylistSummary } | 'queue' | 'search' | null;
+type PlayingOrigin =
+  | { type: 'liked'; offset?: number }
+  | { type: 'playlist'; playlist: PlaylistSummary; offset?: number }
+  | 'queue'
+  | 'search'
+  | null;
 
 function loadSavedAodBrightness(): 'dim' | 'glow' {
   try {
@@ -246,7 +275,6 @@ interface ClockSnapshot {
   minutes: string;
   period: string;
   dateLine: string;
-  minuteIndex: number;
 }
 
 function getClockSnapshot(date: Date): ClockSnapshot {
@@ -264,9 +292,138 @@ function getClockSnapshot(date: Date): ClockSnapshot {
     minutes,
     period,
     dateLine: `${weekday} · ${month} ${day}`,
-    minuteIndex: date.getMinutes(),
   };
 }
+
+/**
+ * Static 60-tick horological perimeter dial for AOD MODE.
+ * Rendered once via React.memo (zero SVG diffing on 5-second progress ticks).
+ */
+const AodDialTicks = memo(function AodDialTicks() {
+  return (
+    <>
+      {AOD_DIAL_TICKS.map((tick) => {
+        const stroke = tick.isCardinal
+          ? 'rgba(29,185,84,0.72)'
+          : tick.isHour
+            ? 'rgba(255,255,255,0.34)'
+            : 'rgba(255,255,255,0.11)';
+        const width = tick.isCardinal ? 2.1 : tick.isHour ? 1.5 : 1;
+        return (
+          <line
+            key={tick.index}
+            x1={tick.x1}
+            y1={tick.y1}
+            x2={tick.x2}
+            y2={tick.y2}
+            stroke={stroke}
+            strokeWidth={width}
+            strokeLinecap="round"
+          />
+        );
+      })}
+    </>
+  );
+});
+
+interface PlaylistsRootListProps {
+  likedTotal: number;
+  playlists: PlaylistSummary[];
+  playlistsLoading: boolean;
+  playlistsNeedsReconnect: boolean;
+  isLiveMode: boolean;
+  onOpenLiked: () => void;
+  onOpenPlaylist: (pl: PlaylistSummary) => void;
+  onConnectSpotify: () => void;
+}
+
+/**
+ * Memoized Playlists root list (Liked Songs + up to 50 user playlists) with
+ * Android 8.0 CSS layout/paint containment for 60fps watch scrolling.
+ */
+const PlaylistsRootList = memo(function PlaylistsRootList({
+  likedTotal,
+  playlists,
+  playlistsLoading,
+  playlistsNeedsReconnect,
+  isLiveMode,
+  onOpenLiked,
+  onOpenPlaylist,
+  onConnectSpotify,
+}: PlaylistsRootListProps) {
+  return (
+    <>
+      {/* TOP PINNED ITEM: LIKED SONGS */}
+      <button
+        type="button"
+        onClick={onOpenLiked}
+        className="watch-row w-full min-h-[66px] px-3 py-2.5 rounded-2xl bg-[#1DB954]/18 ring-1 ring-[#1DB954]/45 active:bg-[#1DB954]/26 flex items-center space-x-3 text-left transition-transform duration-100 active:scale-[0.98]"
+      >
+        <div className="w-[46px] h-[46px] rounded-xl bg-[#1DB954] flex items-center justify-center shrink-0 text-black">
+          <Heart className="w-6 h-6 fill-current" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <p className="text-[16px] font-bold text-white truncate">Liked Songs</p>
+          <p className="text-[13px] text-[#C2F0D2] truncate">
+            {likedTotal} saved tracks
+          </p>
+        </div>
+        <ChevronRight className="w-5 h-5 text-[#1DB954] shrink-0" />
+      </button>
+
+      {/* RECONNECT NOTICE IF OLD TOKEN LACKS PLAYLIST SCOPE */}
+      {playlistsNeedsReconnect && isLiveMode && (
+        <button
+          type="button"
+          onClick={onConnectSpotify}
+          className="watch-row w-full min-h-[54px] px-3 py-2 rounded-2xl bg-white/[0.08] border border-[#1DB954]/45 text-center text-[13px] font-semibold text-[#1DB954] active:bg-white/[0.14]"
+        >
+          Reconnect Spotify to load Playlists
+        </button>
+      )}
+
+      {/* USER PLAYLISTS */}
+      {playlistsLoading && playlists.length === 0 ? (
+        <div className="py-8 flex flex-col items-center justify-center space-y-2 text-[#A4ACB8]">
+          <Loader2 className="w-6 h-6 animate-spin text-[#1DB954]" />
+          <span className="text-[13px]">Loading Playlists...</span>
+        </div>
+      ) : playlists.length === 0 && !playlistsNeedsReconnect ? (
+        <div className="py-6 px-3 text-center text-[13px] text-[#969FAE]">
+          No playlists found in your Spotify library.
+        </div>
+      ) : (
+        playlists.map((pl) => (
+          <button
+            key={pl.id}
+            type="button"
+            onClick={() => onOpenPlaylist(pl)}
+            className="watch-row w-full min-h-[66px] px-3 py-2.5 rounded-2xl bg-white/[0.07] active:bg-white/[0.14] flex items-center space-x-3 text-left transition-transform duration-100 active:scale-[0.98]"
+          >
+            <div className="w-[46px] h-[46px] rounded-xl overflow-hidden shrink-0 bg-white/[0.08]">
+              <AlbumArt
+                src={pl.artworkUrl}
+                alt={pl.name}
+                btSize={84}
+                lazy
+                className="w-full h-full"
+              />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-[16px] font-semibold text-white truncate">
+                {pl.name}
+              </p>
+              <p className="text-[13px] text-[#A4ACB8] truncate">
+                {pl.trackCount} {pl.trackCount === 1 ? 'track' : 'tracks'}
+              </p>
+            </div>
+            <ChevronRight className="w-5 h-5 text-[#969FAE] shrink-0" />
+          </button>
+        ))
+      )}
+    </>
+  );
+});
 
 function getDeviceIcon(type: string) {
   const normalized = type.toLowerCase();
@@ -294,19 +451,26 @@ export const WatchController = memo(function WatchController({
   playback,
   devices,
   queue,
+  queueLoading,
   likedTracks,
+  likedStartOffset,
   likedTotal,
   likedLoading,
   likedLoadingMore,
+  likedLoadingPrev,
   likedHasMore,
+  likedHasPrev,
   playlists,
   playlistsLoading,
   playlistsNeedsReconnect,
   playlistTracks,
+  playlistStartOffset,
   playlistTotal,
   playlistTracksLoading,
   playlistTracksLoadingMore,
+  playlistTracksLoadingPrev,
   playlistHasMore,
+  playlistHasPrev,
   searchResults,
   searchLoading,
   searchError,
@@ -326,6 +490,7 @@ export const WatchController = memo(function WatchController({
   showSafeZone,
   onEnterAod,
   onExitAod,
+  onProgressVisibilityChange,
   onTogglePlay,
   onNext,
   onPrevious,
@@ -336,6 +501,10 @@ export const WatchController = memo(function WatchController({
   onCycleRepeat,
   onSelectTrack,
   onTransferDevice,
+  customClientId,
+  hasDefaultClientId,
+  onSaveCustomClientId,
+  onResetCustomClientId,
   onConnectSpotify,
   onDisconnectSpotify,
   onRefreshBtDevices,
@@ -345,9 +514,11 @@ export const WatchController = memo(function WatchController({
   onRefreshQueue,
   onRefreshLiked,
   onLoadMoreLiked,
+  onLoadPreviousLiked,
   onRefreshPlaylists,
   onOpenPlaylist,
   onLoadMorePlaylistTracks,
+  onLoadPreviousPlaylistTracks,
   onSearchTracks,
   onClearSearch,
 }: WatchControllerProps) {
@@ -356,6 +527,8 @@ export const WatchController = memo(function WatchController({
   const [activePlaylistView, setActivePlaylistView] = useState<'liked' | PlaylistSummary | null>(null);
   const [showExitConfirm, setShowExitConfirm] = useState(false);
   const [showBtPicker, setShowBtPicker] = useState(false);
+  const [showClientIdEditor, setShowClientIdEditor] = useState(false);
+  const [clientIdDraft, setClientIdDraft] = useState(customClientId);
 
   // Search & Circular-Safe In-App Watch Keyboard state
   const [searchQuery, setSearchQuery] = useState('');
@@ -374,20 +547,66 @@ export const WatchController = memo(function WatchController({
   const [showVolumeHud, setShowVolumeHud] = useState(false);
   const [showRemaining, setShowRemaining] = useState(false);
   const [draggingSeekMs, setDraggingSeekMs] = useState<number | null>(null);
+  const [draggingVolumePercent, setDraggingVolumePercent] = useState<number | null>(null);
 
   const hudTimeoutRef = useRef<number | null>(null);
   const aodWakeTimerRef = useRef<number | null>(null);
   const autoAodTimerRef = useRef<number | null>(null);
   const seekBarRef = useRef<HTMLDivElement | null>(null);
+  const seekBarRectRef = useRef<{ left: number; width: number } | null>(null);
+  const seekRafRef = useRef<number | null>(null);
   const draggingSeekMsRef = useRef<number | null>(null);
   const volumeBarRef = useRef<HTMLDivElement | null>(null);
+  const volumeBarRectRef = useRef<{ left: number; width: number } | null>(null);
+  const volumeRafRef = useRef<number | null>(null);
+  const draggingVolumeRef = useRef<number | null>(null);
+  const lastVolSendAtRef = useRef<number>(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const libraryScrollRef = useRef<HTMLDivElement | null>(null);
   const searchScrollRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef<Record<string, number>>({});
-  const pendingCenterTrackRef = useRef<{ listKey: string; autoLoadsLeft: number } | null>(null);
+  const scrollAnchorRef = useRef<{
+    listKey: string;
+    trackKey: string;
+    offsetFromTop: number;
+    direction: 'next' | 'prev';
+    prevFirstKey: string;
+  } | null>(null);
+  const pendingCenterTrackRef = useRef<{
+    listKey: string;
+    direction: 'forward' | 'backward';
+    stepsLeft: number;
+    targetOffset: number | null;
+    triedFlip: boolean;
+  } | null>(null);
   const preMuteVolumeRef = useRef<number>(65);
-  const swipeStartRef = useRef<{ x: number; y: number; width: number; height: number; fromEdge: boolean } | null>(null);
+  const trackSlideDirRef = useRef<'next' | 'prev' | null>(null);
+  const libraryNavDirRef = useRef<'forward' | 'back' | 'tab' | null>(null);
+  const trackSwipeRef = useRef<HTMLDivElement | null>(null);
+  const edgeBackRef = useRef<HTMLDivElement | null>(null);
+  const swipeResetTimerRef = useRef<number | null>(null);
+  const swipeStartRef = useRef<{
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    fromEdge: boolean;
+    mode: 'idle' | 'edge' | 'track' | 'vertical';
+  } | null>(null);
+
+  // Keep draft synced when custom Client ID updates from Phone Companion over Bluetooth
+  useEffect(() => {
+    setClientIdDraft(customClientId);
+  }, [customClientId]);
+
+  // Cleanup any pending slider rAFs or swipe reset timers on unmount
+  useEffect(() => {
+    return () => {
+      if (seekRafRef.current !== null) window.cancelAnimationFrame(seekRafRef.current);
+      if (volumeRafRef.current !== null) window.cancelAnimationFrame(volumeRafRef.current);
+      if (swipeResetTimerRef.current !== null) window.clearTimeout(swipeResetTimerRef.current);
+    };
+  }, []);
 
   const activeLibraryScrollKey =
     libraryTab === 'queue'
@@ -412,13 +631,36 @@ export const WatchController = memo(function WatchController({
     });
   }, []);
 
-  // Update 12-hour digital watch clock & date every 10s (low CPU/battery)
+  // Pause 1-second progress ticking whenever browsing Lists/Search/Volume/Devices (0 background repaints while scrolling)
   useEffect(() => {
-    const updateClock = () => {
-      setClockInfo(getClockSnapshot(new Date()));
+    onProgressVisibilityChange?.(aodMode || screen === 'player');
+  }, [aodMode, onProgressVisibilityChange, screen]);
+
+  // Update 12-hour digital watch clock strictly on minute boundaries (6x fewer wakeups than 10s polling)
+  useEffect(() => {
+    let timerId: number | null = null;
+    const syncClock = () => {
+      const now = new Date();
+      const next = getClockSnapshot(now);
+      setClockInfo((prev) =>
+        prev.compact === next.compact && prev.dateLine === next.dateLine ? prev : next
+      );
+      const msUntilNextMinute = (60 - now.getSeconds()) * 1000 - now.getMilliseconds() + 60;
+      timerId = window.setTimeout(syncClock, Math.max(1000, msUntilNextMinute));
     };
-    const timer = window.setInterval(updateClock, 10_000);
-    return () => window.clearInterval(timer);
+    syncClock();
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        if (timerId !== null) window.clearTimeout(timerId);
+        syncClock();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, []);
 
   // Persist AOD brightness preference
@@ -507,6 +749,89 @@ export const WatchController = memo(function WatchController({
     };
   }, []);
 
+  const captureScrollAnchor = useCallback((listKey: string, direction: 'next' | 'prev') => {
+    const container = libraryScrollRef.current;
+    if (!container) return;
+    const rows = Array.from(container.querySelectorAll<HTMLElement>('[data-track-key]'));
+    if (rows.length === 0) return;
+    const viewTop = container.scrollTop;
+    const viewBottom = viewTop + container.clientHeight;
+    let chosen: HTMLElement | null = null;
+    if (direction === 'next') {
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const row = rows[i];
+        if (row.offsetTop < viewBottom && row.offsetTop + row.offsetHeight > viewTop) {
+          chosen = row;
+          break;
+        }
+      }
+      if (!chosen) chosen = rows[rows.length - 1];
+    } else {
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (row.offsetTop + row.offsetHeight > viewTop) {
+          chosen = row;
+          break;
+        }
+      }
+      if (!chosen) chosen = rows[0];
+    }
+    const trackKey = chosen?.getAttribute('data-track-key');
+    const prevFirstKey = rows[0]?.getAttribute('data-track-key') || '';
+    if (chosen && trackKey) {
+      scrollAnchorRef.current = {
+        listKey,
+        trackKey,
+        offsetFromTop: chosen.offsetTop - container.scrollTop,
+        direction,
+        prevFirstKey,
+      };
+    }
+  }, []);
+
+  // Keep visual scroll position anchored when the 2-page sliding window drops Page 1 or prepends a previous page
+  useLayoutEffect(() => {
+    if (screen !== 'queue') return;
+    const anchor = scrollAnchorRef.current;
+    if (!anchor || anchor.listKey !== activeLibraryScrollKey) return;
+    const container = libraryScrollRef.current;
+    if (!container) return;
+
+    const isStillLoading =
+      activeLibraryScrollKey === 'liked'
+        ? likedLoadingMore || likedLoadingPrev
+        : playlistTracksLoadingMore || playlistTracksLoadingPrev;
+    if (isStillLoading) return;
+
+    const rows = container.querySelectorAll<HTMLElement>('[data-track-key]');
+    let match: HTMLElement | null = null;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].getAttribute('data-track-key') === anchor.trackKey) {
+        match = rows[i];
+        break;
+      }
+    }
+    const newFirstKey = rows[0]?.getAttribute('data-track-key') || '';
+    scrollAnchorRef.current = null;
+    if (match) {
+      // On 'prev', nudge up slightly (~76px = 1 row) only if a new previous page actually prepended
+      const prepended = anchor.direction === 'prev' && newFirstKey !== anchor.prevFirstKey;
+      const nudge = prepended ? -76 : 0;
+      const nextTop = Math.max(0, match.offsetTop - anchor.offsetFromTop + nudge);
+      container.scrollTop = nextTop;
+      savedScrollTopRef.current[activeLibraryScrollKey] = nextTop;
+    }
+  }, [
+    activeLibraryScrollKey,
+    likedLoadingMore,
+    likedLoadingPrev,
+    likedTracks,
+    playlistTracks,
+    playlistTracksLoadingMore,
+    playlistTracksLoadingPrev,
+    screen,
+  ]);
+
   // Restore saved scroll position OR center the Now Playing track when jumping from Song Name
   useEffect(() => {
     if (screen === 'queue') {
@@ -528,31 +853,90 @@ export const WatchController = memo(function WatchController({
             return;
           }
 
-          // If current Liked Song is further down the list, auto-load additional pages to find it
+          // If current track is outside the active 2-page window, scan forward OR backward cleanly
           if (activeLibraryScrollKey === 'liked') {
-            if (likedLoading || likedLoadingMore) return;
-            if (likedHasMore && pending.autoLoadsLeft > 0) {
-              pending.autoLoadsLeft -= 1;
-              onLoadMoreLiked();
-              return;
+            if (likedLoading || likedLoadingMore || likedLoadingPrev) return;
+            if (pending.direction === 'backward') {
+              if (pending.targetOffset !== null && pending.targetOffset < 15 && likedHasPrev) {
+                pending.direction = 'forward';
+                pending.triedFlip = true;
+                pending.stepsLeft = 1;
+                onRefreshLiked(true);
+                return;
+              }
+              if (likedHasPrev && pending.stepsLeft > 0) {
+                pending.stepsLeft -= 1;
+                onLoadPreviousLiked();
+                return;
+              }
+              if (!pending.triedFlip && likedHasMore) {
+                pending.direction = 'forward';
+                pending.triedFlip = true;
+                pending.stepsLeft = 4;
+                onLoadMoreLiked();
+                return;
+              }
+            } else {
+              if (likedHasMore && pending.stepsLeft > 0) {
+                pending.stepsLeft -= 1;
+                onLoadMoreLiked();
+                return;
+              }
+              if (!pending.triedFlip && likedHasPrev) {
+                pending.direction = 'backward';
+                pending.triedFlip = true;
+                pending.stepsLeft = 4;
+                onLoadPreviousLiked();
+                return;
+              }
             }
           } else if (
             activeLibraryScrollKey.startsWith('playlist:') &&
             activePlaylistView &&
             activePlaylistView !== 'liked'
           ) {
-            if (playlistTracksLoading || playlistTracksLoadingMore) return;
-            if (playlistHasMore && pending.autoLoadsLeft > 0) {
-              pending.autoLoadsLeft -= 1;
-              onLoadMorePlaylistTracks(activePlaylistView.id);
-              return;
+            if (playlistTracksLoading || playlistTracksLoadingMore || playlistTracksLoadingPrev) return;
+            if (pending.direction === 'backward') {
+              if (pending.targetOffset !== null && pending.targetOffset < 15 && playlistHasPrev) {
+                pending.direction = 'forward';
+                pending.triedFlip = true;
+                pending.stepsLeft = 1;
+                onOpenPlaylist(activePlaylistView.id, true);
+                return;
+              }
+              if (playlistHasPrev && pending.stepsLeft > 0) {
+                pending.stepsLeft -= 1;
+                onLoadPreviousPlaylistTracks(activePlaylistView.id);
+                return;
+              }
+              if (!pending.triedFlip && playlistHasMore) {
+                pending.direction = 'forward';
+                pending.triedFlip = true;
+                pending.stepsLeft = 4;
+                onLoadMorePlaylistTracks(activePlaylistView.id);
+                return;
+              }
+            } else {
+              if (playlistHasMore && pending.stepsLeft > 0) {
+                pending.stepsLeft -= 1;
+                onLoadMorePlaylistTracks(activePlaylistView.id);
+                return;
+              }
+              if (!pending.triedFlip && playlistHasPrev) {
+                pending.direction = 'backward';
+                pending.triedFlip = true;
+                pending.stepsLeft = 4;
+                onLoadPreviousPlaylistTracks(activePlaylistView.id);
+                return;
+              }
             }
           }
 
-          // Fallback to last remembered scroll position if track isn't in loaded window
+          // Fallback to last remembered scroll position if track isn't in scanned range
           pendingCenterTrackRef.current = null;
         }
 
+        if (scrollAnchorRef.current) return;
         const saved = savedScrollTopRef.current[activeLibraryScrollKey];
         container.scrollTop = typeof saved === 'number' ? saved : 0;
       });
@@ -572,15 +956,23 @@ export const WatchController = memo(function WatchController({
     activeLibraryScrollKey,
     activePlaylistView,
     likedHasMore,
+    likedHasPrev,
     likedLoading,
     likedLoadingMore,
-    likedTracks.length,
+    likedLoadingPrev,
+    likedTracks,
     onLoadMoreLiked,
     onLoadMorePlaylistTracks,
+    onLoadPreviousLiked,
+    onLoadPreviousPlaylistTracks,
+    onOpenPlaylist,
+    onRefreshLiked,
     playlistHasMore,
-    playlistTracks.length,
+    playlistHasPrev,
+    playlistTracks,
     playlistTracksLoading,
     playlistTracksLoadingMore,
+    playlistTracksLoadingPrev,
     playlists.length,
     queue.length,
     screen,
@@ -595,11 +987,13 @@ export const WatchController = memo(function WatchController({
   }, [onTogglePlay]);
 
   const handleNext = useCallback(() => {
+    trackSlideDirRef.current = 'next';
     triggerWatchHaptic(12);
     onNext();
   }, [onNext]);
 
   const handlePrevious = useCallback(() => {
+    trackSlideDirRef.current = 'prev';
     triggerWatchHaptic(12);
     onPrevious();
   }, [onPrevious]);
@@ -646,18 +1040,38 @@ export const WatchController = memo(function WatchController({
       setShowWatchKeyboard(false);
       return;
     }
+    if (screen === 'devices' && showClientIdEditor) {
+      setShowClientIdEditor(false);
+      return;
+    }
+    if (screen === 'devices' && showBtPicker) {
+      setShowBtPicker(false);
+      return;
+    }
     if (screen === 'queue' && libraryTab === 'playlists' && activePlaylistView !== null) {
       pendingCenterTrackRef.current = null;
+      libraryNavDirRef.current = 'back';
       setActivePlaylistView(null);
       return;
     }
     if (screen !== 'player') {
       pendingCenterTrackRef.current = null;
+      libraryNavDirRef.current = null;
       setScreen('player');
       return;
     }
     setShowExitConfirm(true);
-  }, [activePlaylistView, aodMode, libraryTab, onExitAod, screen, showExitConfirm, showWatchKeyboard]);
+  }, [
+    activePlaylistView,
+    aodMode,
+    libraryTab,
+    onExitAod,
+    screen,
+    showBtPicker,
+    showClientIdEditor,
+    showExitConfirm,
+    showWatchKeyboard,
+  ]);
 
   const handleBackRef = useRef(handleBack);
   useEffect(() => {
@@ -686,9 +1100,58 @@ export const WatchController = memo(function WatchController({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const resetSwipeVisuals = useCallback((animateSpring: boolean) => {
+    const trackEl = trackSwipeRef.current;
+    if (trackEl) {
+      if (animateSpring) {
+        trackEl.style.transition = 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease-out';
+        trackEl.style.transform = 'translate3d(0px, 0, 0)';
+        trackEl.style.webkitTransform = 'translate3d(0px, 0, 0)';
+        trackEl.style.opacity = '1';
+        if (swipeResetTimerRef.current !== null) window.clearTimeout(swipeResetTimerRef.current);
+        swipeResetTimerRef.current = window.setTimeout(() => {
+          swipeResetTimerRef.current = null;
+          if (trackSwipeRef.current) {
+            trackSwipeRef.current.style.transition = '';
+            trackSwipeRef.current.style.transform = '';
+            trackSwipeRef.current.style.webkitTransform = '';
+            trackSwipeRef.current.style.opacity = '';
+          }
+        }, 190);
+      } else {
+        trackEl.style.transition = '';
+        trackEl.style.transform = '';
+        trackEl.style.webkitTransform = '';
+        trackEl.style.opacity = '';
+      }
+    }
+
+    const edgeEl = edgeBackRef.current;
+    if (edgeEl) {
+      edgeEl.style.transition = animateSpring
+        ? 'transform 160ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease-out'
+        : '';
+      edgeEl.style.transform = 'translate3d(-38px, -50%, 0) scale(0.85)';
+      edgeEl.style.webkitTransform = 'translate3d(-38px, -50%, 0) scale(0.85)';
+      edgeEl.style.opacity = '0';
+      edgeEl.style.borderColor = 'rgba(255,255,255,0.22)';
+    }
+  }, []);
+
   // Touch gestures: left-edge swipe-right = Back; center swipe left/right on Home = Next/Previous track
+  // Live finger-following GPU transforms run directly on DOM refs (0 React re-renders during touchmove!)
   const handleContainerTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     resetAutoAodTimer();
+    if (swipeResetTimerRef.current !== null) {
+      window.clearTimeout(swipeResetTimerRef.current);
+      swipeResetTimerRef.current = null;
+    }
+    if (trackSwipeRef.current) {
+      trackSwipeRef.current.style.transition = '';
+    }
+    if (edgeBackRef.current) {
+      edgeBackRef.current.style.transition = '';
+    }
     if (e.touches.length !== 1) {
       swipeStartRef.current = null;
       return;
@@ -707,13 +1170,70 @@ export const WatchController = memo(function WatchController({
       width: rect.width || SIZE,
       height: rect.height || SIZE,
       fromEdge: relX <= (rect.width || SIZE) * 0.24,
+      mode: 'idle',
     };
+  };
+
+  const handleContainerTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    const start = swipeStartRef.current;
+    if (!start || e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    const absDx = Math.abs(dx);
+    const absDy = Math.abs(dy);
+
+    if (start.mode === 'idle') {
+      if (absDx < 8 && absDy < 8) return;
+      if (absDy > absDx * 1.1) {
+        start.mode = 'vertical';
+        return;
+      }
+      if (start.fromEdge && dx > 0) {
+        start.mode = 'edge';
+      } else if (!aodMode && screen === 'player' && !showExitConfirm && !start.fromEdge) {
+        start.mode = 'track';
+      } else {
+        start.mode = 'vertical';
+        return;
+      }
+    }
+
+    if (start.mode === 'edge') {
+      const edgeEl = edgeBackRef.current;
+      if (edgeEl) {
+        const threshold = start.width * 0.16;
+        const progress = Math.max(0, Math.min(1.25, dx / Math.max(1, threshold)));
+        const translateX = -38 + Math.min(54, progress * 46);
+        const scale = 0.85 + Math.min(0.2, progress * 0.18);
+        const opacity = Math.max(0, Math.min(1, progress * 1.15));
+        edgeEl.style.transform = `translate3d(${translateX.toFixed(1)}px, -50%, 0) scale(${scale.toFixed(3)})`;
+        edgeEl.style.webkitTransform = `translate3d(${translateX.toFixed(1)}px, -50%, 0) scale(${scale.toFixed(3)})`;
+        edgeEl.style.opacity = opacity.toFixed(3);
+        edgeEl.style.borderColor = progress >= 1 ? 'rgba(29,185,84,0.9)' : 'rgba(255,255,255,0.22)';
+      }
+      return;
+    }
+
+    if (start.mode === 'track') {
+      const trackEl = trackSwipeRef.current;
+      if (trackEl) {
+        const clampedDx = Math.sign(dx) * Math.min(36, absDx * 0.36);
+        const opacity = Math.max(0.68, 1 - Math.abs(clampedDx) / 115);
+        trackEl.style.transform = `translate3d(${clampedDx.toFixed(1)}px, 0, 0)`;
+        trackEl.style.webkitTransform = `translate3d(${clampedDx.toFixed(1)}px, 0, 0)`;
+        trackEl.style.opacity = opacity.toFixed(3);
+      }
+    }
   };
 
   const handleContainerTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
     const start = swipeStartRef.current;
     swipeStartRef.current = null;
-    if (!start || e.changedTouches.length !== 1) return;
+    if (!start || e.changedTouches.length !== 1) {
+      resetSwipeVisuals(true);
+      return;
+    }
     const touch = e.changedTouches[0];
     const dx = touch.clientX - start.x;
     const absDx = Math.abs(dx);
@@ -721,6 +1241,7 @@ export const WatchController = memo(function WatchController({
 
     // Left-edge swipe right -> Back
     if (start.fromEdge && dx >= start.width * 0.16 && dy < start.height * 0.18 && dx > dy * 1.4) {
+      resetSwipeVisuals(false);
       handleBack();
       return;
     }
@@ -734,12 +1255,21 @@ export const WatchController = memo(function WatchController({
       dy < start.height * 0.18 &&
       absDx > dy * 1.45
     ) {
+      resetSwipeVisuals(false);
       if (dx < 0) {
         handleNext();
       } else if (!start.fromEdge) {
         handlePrevious();
       }
+      return;
     }
+
+    resetSwipeVisuals(true);
+  };
+
+  const handleContainerTouchCancel = () => {
+    swipeStartRef.current = null;
+    resetSwipeVisuals(true);
   };
 
   const handleConfirmExit = () => {
@@ -771,7 +1301,7 @@ export const WatchController = memo(function WatchController({
     }
   }, [screen, useSystemKeyboard]);
 
-  const triggerVolumeHud = () => {
+  const triggerVolumeHud = useCallback(() => {
     setShowVolumeHud(true);
     if (hudTimeoutRef.current) {
       window.clearTimeout(hudTimeoutRef.current);
@@ -779,7 +1309,28 @@ export const WatchController = memo(function WatchController({
     hudTimeoutRef.current = window.setTimeout(() => {
       setShowVolumeHud(false);
     }, 1500);
-  };
+  }, []);
+
+  // Enable native rotary crown -> volume only on Player, Volume, or AOD (so crown still scrolls Lists/Search/Devices)
+  useEffect(() => {
+    if (!isNativeApp) return;
+    setDeviceRotaryVolumeActive(!showExitConfirm && (aodMode || screen === 'player' || screen === 'volume'));
+  }, [aodMode, isNativeApp, screen, showExitConfirm]);
+
+  // Listen for Android watch hardware volume keys & rotary crown scroll events
+  useEffect(() => {
+    if (!isNativeApp) return;
+    const handlePromise = btAddHardwareVolumeListener((delta) => {
+      onAdjustVolume(delta);
+      triggerWatchHaptic(8);
+      triggerVolumeHud();
+    });
+    return () => {
+      if (handlePromise) {
+        void handlePromise.then((h) => h.remove());
+      }
+    };
+  }, [isNativeApp, onAdjustVolume, triggerVolumeHud]);
 
   // Rotary bezel / mouse wheel adjusts volume from Now Playing or Volume view
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
@@ -791,6 +1342,8 @@ export const WatchController = memo(function WatchController({
   };
 
   const effectiveProgressMs = draggingSeekMs !== null ? draggingSeekMs : playback.progressMs;
+  const effectiveVolumePercent =
+    draggingVolumePercent !== null ? draggingVolumePercent : playback.volumePercent;
 
   const progressRatio = useMemo(() => {
     if (!playback.track.durationMs) return 0;
@@ -817,16 +1370,42 @@ export const WatchController = memo(function WatchController({
     );
   }, [devices, playback.device]);
 
-  const computeSeekMsFromPointer = (clientX: number): number | null => {
+  // Cache Seek bar rect once per gesture & throttle state to vsync (60fps zero-layout-thrash drag)
+  const cacheSeekBarRect = () => {
     const el = seekBarRef.current;
-    if (!el || !playback.track.durationMs) return null;
+    if (!el) return null;
     const rect = el.getBoundingClientRect();
     if (!rect.width) return null;
+    const cached = { left: rect.left, width: rect.width };
+    seekBarRectRef.current = cached;
+    return cached;
+  };
+
+  const computeSeekMsFromPointer = (clientX: number, useCachedRect = false): number | null => {
+    if (!playback.track.durationMs) return null;
+    const rect = (useCachedRect && seekBarRectRef.current) || cacheSeekBarRect();
+    if (!rect || !rect.width) return null;
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     return Math.round(ratio * playback.track.durationMs);
   };
 
+  const scheduleSeekVisualUpdate = (nextMs: number) => {
+    draggingSeekMsRef.current = nextMs;
+    if (seekRafRef.current !== null) return;
+    seekRafRef.current = window.requestAnimationFrame(() => {
+      seekRafRef.current = null;
+      if (draggingSeekMsRef.current !== null) {
+        setDraggingSeekMs(draggingSeekMsRef.current);
+      }
+    });
+  };
+
   const commitSeekDrag = () => {
+    if (seekRafRef.current !== null) {
+      window.cancelAnimationFrame(seekRafRef.current);
+      seekRafRef.current = null;
+    }
+    seekBarRectRef.current = null;
     const targetMs = draggingSeekMsRef.current;
     draggingSeekMsRef.current = null;
     setDraggingSeekMs(null);
@@ -836,16 +1415,16 @@ export const WatchController = memo(function WatchController({
   };
 
   const handleSeekMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    const initial = computeSeekMsFromPointer(e.clientX);
+    cacheSeekBarRect();
+    const initial = computeSeekMsFromPointer(e.clientX, true);
     if (initial !== null) {
       draggingSeekMsRef.current = initial;
       setDraggingSeekMs(initial);
     }
     const onMove = (ev: MouseEvent) => {
-      const next = computeSeekMsFromPointer(ev.clientX);
+      const next = computeSeekMsFromPointer(ev.clientX, true);
       if (next !== null) {
-        draggingSeekMsRef.current = next;
-        setDraggingSeekMs(next);
+        scheduleSeekVisualUpdate(next);
       }
     };
     const onUp = () => {
@@ -857,13 +1436,24 @@ export const WatchController = memo(function WatchController({
     window.addEventListener('mouseup', onUp);
   };
 
-  const handleSeekTouch = (e: React.TouchEvent<HTMLDivElement>) => {
+  const handleSeekTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     e.stopPropagation();
+    cacheSeekBarRect();
     if (e.touches[0]) {
-      const next = computeSeekMsFromPointer(e.touches[0].clientX);
+      const next = computeSeekMsFromPointer(e.touches[0].clientX, true);
       if (next !== null) {
         draggingSeekMsRef.current = next;
         setDraggingSeekMs(next);
+      }
+    }
+  };
+
+  const handleSeekTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (e.touches[0]) {
+      const next = computeSeekMsFromPointer(e.touches[0].clientX, true);
+      if (next !== null) {
+        scheduleSeekVisualUpdate(next);
       }
     }
   };
@@ -873,32 +1463,104 @@ export const WatchController = memo(function WatchController({
     commitSeekDrag();
   };
 
-  // Custom touch-accurate Volume slider (reliable inside CSS transform: scale on Android 8.0 WebView)
-  const handleVolumePointer = (clientX: number) => {
+  // Custom touch-accurate Volume slider with cached bounds & rAF throttling (60fps zero-layout-thrash drag)
+  const cacheVolumeBarRect = () => {
     const el = volumeBarRef.current;
-    if (!el) return;
+    if (!el) return null;
     const rect = el.getBoundingClientRect();
-    if (!rect.width) return;
+    if (!rect.width) return null;
+    const cached = { left: rect.left, width: rect.width };
+    volumeBarRectRef.current = cached;
+    return cached;
+  };
+
+  const computeVolumeFromPointer = (clientX: number, useCachedRect = false): number | null => {
+    const rect = (useCachedRect && volumeBarRectRef.current) || cacheVolumeBarRect();
+    if (!rect || !rect.width) return null;
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    onSetVolume(Math.round(ratio * 100));
+    return Math.round(ratio * 100);
+  };
+
+  const updateVolumeDuringDrag = (nextPct: number, immediateSend = false) => {
+    draggingVolumeRef.current = nextPct;
+    if (volumeRafRef.current === null) {
+      volumeRafRef.current = window.requestAnimationFrame(() => {
+        volumeRafRef.current = null;
+        if (draggingVolumeRef.current !== null) {
+          setDraggingVolumePercent(draggingVolumeRef.current);
+        }
+      });
+    }
+    const now = Date.now();
+    if (immediateSend || now - lastVolSendAtRef.current >= 70) {
+      lastVolSendAtRef.current = now;
+      onSetVolume(nextPct);
+    }
+  };
+
+  const commitVolumeDrag = () => {
+    if (volumeRafRef.current !== null) {
+      window.cancelAnimationFrame(volumeRafRef.current);
+      volumeRafRef.current = null;
+    }
+    volumeBarRectRef.current = null;
+    const finalPct = draggingVolumeRef.current;
+    draggingVolumeRef.current = null;
+    setDraggingVolumePercent(null);
+    if (finalPct !== null) {
+      onSetVolume(finalPct);
+    }
   };
 
   const handleVolumeMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    handleVolumePointer(e.clientX);
-    const onMove = (ev: MouseEvent) => handleVolumePointer(ev.clientX);
+    cacheVolumeBarRect();
+    const initial = computeVolumeFromPointer(e.clientX, true);
+    if (initial !== null) {
+      draggingVolumeRef.current = initial;
+      setDraggingVolumePercent(initial);
+      lastVolSendAtRef.current = Date.now();
+      onSetVolume(initial);
+    }
+    const onMove = (ev: MouseEvent) => {
+      const next = computeVolumeFromPointer(ev.clientX, true);
+      if (next !== null) updateVolumeDuringDrag(next);
+    };
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      commitVolumeDrag();
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
   };
 
-  const handleVolumeTouch = (e: React.TouchEvent<HTMLDivElement>) => {
+  const handleVolumeTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    cacheVolumeBarRect();
+    if (e.touches[0]) {
+      const next = computeVolumeFromPointer(e.touches[0].clientX, true);
+      if (next !== null) {
+        draggingVolumeRef.current = next;
+        setDraggingVolumePercent(next);
+        lastVolSendAtRef.current = Date.now();
+        onSetVolume(next);
+      }
+    }
+  };
+
+  const handleVolumeTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
     e.stopPropagation();
     if (e.touches[0]) {
-      handleVolumePointer(e.touches[0].clientX);
+      const next = computeVolumeFromPointer(e.touches[0].clientX, true);
+      if (next !== null) {
+        updateVolumeDuringDrag(next);
+      }
     }
+  };
+
+  const handleVolumeTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    commitVolumeDrag();
   };
 
   const handleToggleMute = () => {
@@ -927,6 +1589,7 @@ export const WatchController = memo(function WatchController({
 
   // Preserve last activePlaylistView & scroll position when reopening Library
   const openLibrary = (tab?: 'playlists' | 'queue') => {
+    libraryNavDirRef.current = null;
     const targetTab = tab ?? libraryTab;
     setLibraryTab(targetTab);
     if (targetTab === 'playlists') {
@@ -941,13 +1604,29 @@ export const WatchController = memo(function WatchController({
   // Clicking the Song Name on Home jumps directly to the Now Playing track's scrolling position in Liked Songs (or active playlist)
   const handleSongNameClick = () => {
     const inLoadedLiked = likedTracks.some((t) => isSameTrack(t, playback.track));
+    const isLikedOrigin =
+      Boolean(playingOrigin && typeof playingOrigin === 'object' && playingOrigin.type === 'liked');
     const isFromLiked =
-      playingOrigin === 'liked' ||
-      (playingOrigin === null && (inLoadedLiked || playback.isLiked));
+      isLikedOrigin || (playingOrigin === null && (inLoadedLiked || playback.isLiked));
 
     if (isFromLiked) {
       triggerWatchHaptic(12);
-      pendingCenterTrackRef.current = { listKey: 'liked', autoLoadsLeft: 3 };
+      const targetOffset =
+        playingOrigin &&
+        typeof playingOrigin === 'object' &&
+        playingOrigin.type === 'liked' &&
+        typeof playingOrigin.offset === 'number'
+          ? playingOrigin.offset
+          : null;
+      const direction: 'forward' | 'backward' =
+        targetOffset !== null && targetOffset < likedStartOffset ? 'backward' : 'forward';
+      pendingCenterTrackRef.current = {
+        listKey: 'liked',
+        direction,
+        stepsLeft: 4,
+        targetOffset,
+        triedFlip: false,
+      };
       setLibraryTab('playlists');
       setActivePlaylistView('liked');
       onRefreshLiked();
@@ -957,9 +1636,15 @@ export const WatchController = memo(function WatchController({
 
     if (playingOrigin && typeof playingOrigin === 'object' && playingOrigin.type === 'playlist') {
       triggerWatchHaptic(12);
+      const targetOffset = typeof playingOrigin.offset === 'number' ? playingOrigin.offset : null;
+      const direction: 'forward' | 'backward' =
+        targetOffset !== null && targetOffset < playlistStartOffset ? 'backward' : 'forward';
       pendingCenterTrackRef.current = {
         listKey: `playlist:${playingOrigin.playlist.id}`,
-        autoLoadsLeft: 2,
+        direction,
+        stepsLeft: 4,
+        targetOffset,
+        triedFlip: false,
       };
       setLibraryTab('playlists');
       setActivePlaylistView(playingOrigin.playlist);
@@ -1009,6 +1694,155 @@ export const WatchController = memo(function WatchController({
     setScreen('volume');
   };
 
+  // Stable memoized callbacks for TrackListView so 1-second progressMs ticks never re-render track lists
+  const handleSelectLikedItem = useCallback(
+    (item: TrackItem, idx: number) => {
+      trackSlideDirRef.current = null;
+      triggerWatchHaptic(12);
+      const absoluteOffset = item.listOffset ?? likedStartOffset + idx;
+      setPlayingOrigin({ type: 'liked', offset: absoluteOffset });
+      onSelectTrack(item, likedTracks.slice(idx + 1, idx + 51), undefined, {
+        type: 'liked',
+        absoluteOffset,
+      });
+      setScreen('player');
+    },
+    [likedStartOffset, likedTracks, onSelectTrack]
+  );
+
+  const handleLoadMoreLikedClick = useCallback(() => {
+    triggerWatchHaptic(10);
+    captureScrollAnchor('liked', 'next');
+    onLoadMoreLiked();
+  }, [captureScrollAnchor, onLoadMoreLiked]);
+
+  const handleLoadPrevLikedClick = useCallback(() => {
+    triggerWatchHaptic(10);
+    captureScrollAnchor('liked', 'prev');
+    onLoadPreviousLiked();
+  }, [captureScrollAnchor, onLoadPreviousLiked]);
+
+  const handleResetLikedToTop = useCallback(() => {
+    triggerWatchHaptic(12);
+    scrollAnchorRef.current = null;
+    pendingCenterTrackRef.current = null;
+    savedScrollTopRef.current['liked'] = 0;
+    if (libraryScrollRef.current) {
+      libraryScrollRef.current.scrollTop = 0;
+    }
+    onRefreshLiked(true);
+  }, [onRefreshLiked]);
+
+  const handleSelectPlaylistItem = useCallback(
+    (item: TrackItem, idx: number) => {
+      if (!activePlaylistView || activePlaylistView === 'liked') return;
+      trackSlideDirRef.current = null;
+      triggerWatchHaptic(12);
+      const absoluteOffset = item.listOffset ?? playlistStartOffset + idx;
+      setPlayingOrigin({ type: 'playlist', playlist: activePlaylistView, offset: absoluteOffset });
+      onSelectTrack(item, playlistTracks.slice(idx + 1, idx + 51), activePlaylistView.uri, {
+        type: 'playlist',
+        playlistId: activePlaylistView.id,
+        playlistUri: activePlaylistView.uri,
+        absoluteOffset,
+      });
+      setScreen('player');
+    },
+    [activePlaylistView, onSelectTrack, playlistStartOffset, playlistTracks]
+  );
+
+  const handleLoadMorePlaylistClick = useCallback(() => {
+    if (!activePlaylistView || activePlaylistView === 'liked') return;
+    triggerWatchHaptic(10);
+    captureScrollAnchor(`playlist:${activePlaylistView.id}`, 'next');
+    onLoadMorePlaylistTracks(activePlaylistView.id);
+  }, [activePlaylistView, captureScrollAnchor, onLoadMorePlaylistTracks]);
+
+  const handleLoadPrevPlaylistClick = useCallback(() => {
+    if (!activePlaylistView || activePlaylistView === 'liked') return;
+    triggerWatchHaptic(10);
+    captureScrollAnchor(`playlist:${activePlaylistView.id}`, 'prev');
+    onLoadPreviousPlaylistTracks(activePlaylistView.id);
+  }, [activePlaylistView, captureScrollAnchor, onLoadPreviousPlaylistTracks]);
+
+  const handleResetPlaylistToTop = useCallback(() => {
+    if (!activePlaylistView || activePlaylistView === 'liked') return;
+    triggerWatchHaptic(12);
+    const listKey = `playlist:${activePlaylistView.id}`;
+    scrollAnchorRef.current = null;
+    pendingCenterTrackRef.current = null;
+    savedScrollTopRef.current[listKey] = 0;
+    if (libraryScrollRef.current) {
+      libraryScrollRef.current.scrollTop = 0;
+    }
+    onOpenPlaylist(activePlaylistView.id, true);
+  }, [activePlaylistView, onOpenPlaylist]);
+
+  const handleSelectQueueItem = useCallback(
+    (item: TrackItem, idx: number) => {
+      trackSlideDirRef.current = null;
+      triggerWatchHaptic(12);
+      setPlayingOrigin('queue');
+      onSelectTrack(item, queue.slice(idx + 1, idx + 51), undefined, { type: 'queue' });
+      setScreen('player');
+    },
+    [onSelectTrack, queue]
+  );
+
+  const handleSelectSearchItem = useCallback(
+    (item: TrackItem) => {
+      trackSlideDirRef.current = null;
+      triggerWatchHaptic(12);
+      setPlayingOrigin('search');
+      setRecentSearches(saveRecentSearch(searchQuery));
+      onSelectTrack(item, undefined, undefined, { type: 'search' });
+      setScreen('player');
+    },
+    [onSelectTrack, searchQuery]
+  );
+
+  const handleOpenLikedRoot = useCallback(() => {
+    libraryNavDirRef.current = 'forward';
+    setActivePlaylistView('liked');
+    onRefreshLiked();
+  }, [onRefreshLiked]);
+
+  const handleOpenPlaylistRoot = useCallback(
+    (pl: PlaylistSummary) => {
+      libraryNavDirRef.current = 'forward';
+      setActivePlaylistView(pl);
+      onOpenPlaylist(pl.id);
+    },
+    [onOpenPlaylist]
+  );
+
+  const activeTrackRangeLabel = useMemo(() => {
+    if (libraryTab !== 'playlists' || activePlaylistView === null) return '';
+    const isLiked = activePlaylistView === 'liked';
+    const items = isLiked ? likedTracks : playlistTracks;
+    const total = isLiked ? likedTotal : playlistTotal;
+    const startOff = isLiked ? likedStartOffset : playlistStartOffset;
+    if (items.length === 0) return `${total} tracks`;
+    const firstNum = (items[0].listOffset ?? startOff) + 1;
+    const lastNum = Math.min(
+      total > 0 ? total : startOff + items.length,
+      (items[items.length - 1].listOffset ?? startOff + items.length - 1) + 1
+    );
+    if (total > items.length || startOff > 0) {
+      return `${firstNum}–${lastNum} of ${total}`;
+    }
+    return `${total} ${total === 1 ? 'track' : 'tracks'}`;
+  }, [
+    activePlaylistView,
+    libraryTab,
+    likedStartOffset,
+    likedTotal,
+    likedTracks,
+    playlistStartOffset,
+    playlistTotal,
+    playlistTracks,
+  ]);
+
   const shapeRadiusClass = shape === 'round' ? 'rounded-full' : 'rounded-[44px]';
   const showMiddleLeftBack = !aodMode && screen !== 'player' && !showExitConfirm && !(screen === 'search' && showWatchKeyboard);
   const activeKeyRows = keyboardNumbersMode ? KEYBOARD_NUM_ROWS : KEYBOARD_ALPHA_ROWS;
@@ -1021,11 +1855,27 @@ export const WatchController = memo(function WatchController({
       }}
       onMouseDown={resetAutoAodTimer}
       onTouchStart={handleContainerTouchStart}
+      onTouchMove={handleContainerTouchMove}
       onTouchEnd={handleContainerTouchEnd}
+      onTouchCancel={handleContainerTouchCancel}
       role="region"
       aria-label="466 by 466 Android Spotify Controller (376.58 PPI calibrated)"
       className={`relative w-[466px] h-[466px] bg-black text-[#F5F7FA] overflow-hidden select-none touch-manipulation ${shapeRadiusClass}`}
     >
+      {/* Live Left-Edge Pull-Back Indicator (GPU-only direct DOM transform — 0 React re-renders) */}
+      <div
+        ref={edgeBackRef}
+        aria-hidden="true"
+        className="pointer-events-none absolute left-[10px] z-40 w-[40px] h-[40px] rounded-full bg-[#161A20]/95 border border-white/22 flex items-center justify-center text-white shadow-[0_4px_14px_rgba(0,0,0,0.85)]"
+        style={{
+          top: '50%',
+          opacity: 0,
+          transform: 'translate3d(-38px, -50%, 0) scale(0.85)',
+          WebkitTransform: 'translate3d(-38px, -50%, 0) scale(0.85)',
+        }}
+      >
+        <ChevronLeft className="w-5 h-5" />
+      </div>
       {/* Pure AMOLED #000000 background (zero GPU blur/gradient overdraw, maximum watch battery savings) */}
 
       {/* Mandatory 3-Second First-Launch AMOLED Splash Screen (Background BT & Spotify boot runs underneath) */}
@@ -1040,30 +1890,8 @@ export const WatchController = memo(function WatchController({
           className="pointer-events-none absolute inset-0 z-20"
           aria-hidden="true"
         >
-          {/* 60 Precision Horological Perimeter Ticks */}
-          {AOD_DIAL_TICKS.map((tick) => {
-            const isActiveMinute = tick.index === clockInfo.minuteIndex;
-            const stroke = isActiveMinute
-              ? '#1DB954'
-              : tick.isCardinal
-                ? 'rgba(29,185,84,0.72)'
-                : tick.isHour
-                  ? 'rgba(255,255,255,0.34)'
-                  : 'rgba(255,255,255,0.11)';
-            const width = isActiveMinute ? 2.6 : tick.isCardinal ? 2.1 : tick.isHour ? 1.5 : 1;
-            return (
-              <line
-                key={tick.index}
-                x1={tick.x1}
-                y1={tick.y1}
-                x2={tick.x2}
-                y2={tick.y2}
-                stroke={stroke}
-                strokeWidth={width}
-                strokeLinecap="round"
-              />
-            );
-          })}
+          {/* 60 Static Precision Horological Perimeter Ticks (memoized, no moving minute marker) */}
+          <AodDialTicks />
 
           {/* Razor-Sharp Inner Song Progress Arc */}
           <circle
@@ -1121,7 +1949,7 @@ export const WatchController = memo(function WatchController({
             strokeLinecap="round"
             strokeDasharray={RING_CIRCUMFERENCE}
             strokeDashoffset={progressDashOffset}
-            className="transition-[stroke-dashoffset] duration-300 ease-out"
+            className={draggingSeekMs !== null ? '' : 'transition-[stroke-dashoffset] duration-300 ease-out'}
           />
         </svg>
       ) : (
@@ -1130,15 +1958,18 @@ export const WatchController = memo(function WatchController({
           aria-hidden="true"
         >
           <div
-            className="h-full bg-[#1DB954] transition-transform duration-300 origin-left"
-            style={{ transform: `scaleX(${progressRatio})` }}
+            className={`h-full bg-[#1DB954] origin-left ${draggingSeekMs !== null ? '' : 'transition-transform duration-300'}`}
+            style={{
+              transform: `scaleX(${progressRatio})`,
+              WebkitTransform: `scaleX(${progressRatio})`,
+            }}
           />
         </div>
       )}
 
       {/* Rotary Bezel Volume HUD Overlay */}
       {!aodMode && showVolumeHud && (
-        <div className="pointer-events-none absolute inset-0 z-30" aria-live="polite">
+        <div className="watch-hud-enter pointer-events-none absolute inset-0 z-30" aria-live="polite">
           <svg
             width={SIZE}
             height={SIZE}
@@ -1206,7 +2037,7 @@ export const WatchController = memo(function WatchController({
           aria-labelledby="exit-dialog-title"
           className="absolute inset-0 z-50 bg-black/88 flex items-center justify-center px-[50px]"
         >
-          <div className="w-full max-w-[310px] rounded-3xl bg-[#15181E] border border-white/15 p-6 text-center shadow-[0_18px_44px_rgba(0,0,0,0.9)]">
+          <div className="watch-hud-enter w-full max-w-[310px] rounded-3xl bg-[#15181E] border border-white/15 p-6 text-center shadow-[0_18px_44px_rgba(0,0,0,0.9)]">
             <h2 id="exit-dialog-title" className="text-[20px] font-bold text-white">
               Exit Spotty Watch?
             </h2>
@@ -1217,14 +2048,14 @@ export const WatchController = memo(function WatchController({
               <button
                 type="button"
                 onClick={() => setShowExitConfirm(false)}
-                className="min-h-[52px] rounded-2xl bg-white/[0.11] hover:bg-white/[0.18] text-[15px] font-semibold text-white active:scale-95 transition-colors"
+                className="min-h-[52px] rounded-2xl bg-white/[0.11] hover:bg-white/[0.18] text-[15px] font-semibold text-white active:scale-95 transition-[transform,background-color] duration-150 ease-out"
               >
                 Stay
               </button>
               <button
                 type="button"
                 onClick={handleConfirmExit}
-                className="min-h-[52px] rounded-2xl bg-[#1DB954] hover:bg-[#1ED760] text-[15px] font-semibold text-black active:scale-95 transition-colors"
+                className="min-h-[52px] rounded-2xl bg-[#1DB954] hover:bg-[#1ED760] text-[15px] font-semibold text-black active:scale-95 transition-[transform,background-color] duration-150 ease-out"
               >
                 Exit
               </button>
@@ -1246,7 +2077,7 @@ export const WatchController = memo(function WatchController({
             }
           }}
           aria-label="Double-tap to exit AOD MODE and wake display"
-          className="relative z-10 w-full h-full bg-black flex flex-col items-center justify-center px-[52px] text-center cursor-pointer"
+          className="watch-aod-enter relative z-10 w-full h-full bg-black flex flex-col items-center justify-center px-[52px] text-center cursor-pointer"
         >
           <div
             className={`w-full flex flex-col items-center justify-center transition-[transform,opacity] duration-700 ease-in-out ${
@@ -1358,13 +2189,15 @@ export const WatchController = memo(function WatchController({
                 }}
                 aria-label={playback.isPlaying ? 'Pause' : 'Play'}
                 style={{ marginLeft: '24px', marginRight: '24px' }}
-                className="w-[60px] h-[60px] rounded-full border border-[#1DB954]/55 hover:border-[#1DB954] flex items-center justify-center text-white/92 active:scale-90 transition-transform"
+                className="w-[60px] h-[60px] rounded-full border border-[#1DB954]/55 hover:border-[#1DB954] flex items-center justify-center text-white/92 active:scale-90 transition-transform duration-150 ease-out"
               >
-                {playback.isPlaying ? (
-                  <Pause className="w-[24px] h-[24px]" strokeWidth={1.9} />
-                ) : (
-                  <Play className="w-[24px] h-[24px] translate-x-0.5" strokeWidth={1.9} />
-                )}
+                <span key={playback.isPlaying ? 'aod-pause' : 'aod-play'} className="watch-icon-pop flex items-center justify-center">
+                  {playback.isPlaying ? (
+                    <Pause className="w-[24px] h-[24px]" strokeWidth={1.9} />
+                  ) : (
+                    <Play className="w-[24px] h-[24px] translate-x-0.5" strokeWidth={1.9} />
+                  )}
+                </span>
               </button>
 
               <button
@@ -1408,7 +2241,7 @@ export const WatchController = memo(function WatchController({
         <div className="relative z-10 w-full h-full flex flex-col">
           {/* SCREEN 1: NOW PLAYING (Recalibrated for 1.75" 466×466 @ 376.58 PPI) */}
           {screen === 'player' && (
-            <div className="w-full h-full flex flex-col justify-between pt-[20px] pb-[20px]">
+            <div className="watch-screen-enter w-full h-full flex flex-col justify-between pt-[20px] pb-[20px]">
               {/* Two-Tier Circular-Safe Top Header: Narrow Apex Clock + Wider Second Line for Link & Battery */}
               <div className="flex flex-col items-center justify-center leading-none">
                 <span className="font-mono tabular-nums text-[13px] font-semibold text-[#F5F7FA] tracking-[0.02em]">
@@ -1455,30 +2288,43 @@ export const WatchController = memo(function WatchController({
                 </div>
               </div>
 
-              {/* Centered Track Info Stack (Album Art + Title + Artist + Time with generous 376.58 PPI spacing) */}
+              {/* Centered Track Info Stack (Live finger-following swipe + GPU track-change slide/fade) */}
               <div className="px-[48px] flex flex-col items-center text-center">
-                <div className="w-[62px] h-[62px] rounded-2xl overflow-hidden shrink-0 ring-1 ring-white/15">
-                  <AlbumArt
-                    src={playback.track.artworkUrl}
-                    alt={`${playback.track.title} cover art`}
-                    btSize={160}
-                    priority="high"
-                    className="w-full h-full"
-                  />
+                <div ref={trackSwipeRef} className="flex flex-col items-center text-center">
+                  <div
+                    key={playback.track.id || playback.track.title}
+                    className={`flex flex-col items-center text-center ${
+                      trackSlideDirRef.current === 'next'
+                        ? 'watch-track-next'
+                        : trackSlideDirRef.current === 'prev'
+                          ? 'watch-track-prev'
+                          : 'watch-track-fade'
+                    }`}
+                  >
+                  <div className="w-[62px] h-[62px] rounded-2xl overflow-hidden shrink-0 ring-1 ring-white/15">
+                    <AlbumArt
+                      src={playback.track.artworkUrl}
+                      alt={`${playback.track.title} cover art`}
+                      btSize={160}
+                      priority="high"
+                      className="w-full h-full"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSongNameClick}
+                    title="Jump to playing track in list"
+                    className="mt-2 max-w-[310px] rounded-lg px-2 py-0.5 active:scale-[0.97] transition-transform focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954]"
+                  >
+                    <h1 className="text-[19px] font-bold leading-snug text-white hover:text-[#1DB954] truncate tracking-[0.01em] transition-colors">
+                      {playback.track.title}
+                    </h1>
+                  </button>
+                  <p className="mt-0.5 text-[14px] font-medium text-[#B8C0CC] truncate max-w-[280px]">
+                    {playback.track.artist}
+                  </p>
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleSongNameClick}
-                  title="Jump to playing track in list"
-                  className="mt-2 max-w-[310px] rounded-lg px-2 py-0.5 active:scale-[0.97] transition-transform focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1DB954]"
-                >
-                  <h1 className="text-[19px] font-bold leading-snug text-white hover:text-[#1DB954] truncate tracking-[0.01em] transition-colors">
-                    {playback.track.title}
-                  </h1>
-                </button>
-                <p className="mt-0.5 text-[14px] font-medium text-[#B8C0CC] truncate max-w-[280px]">
-                  {playback.track.artist}
-                </p>
                 <button
                   type="button"
                   onClick={() => setShowRemaining((prev) => !prev)}
@@ -1493,7 +2339,7 @@ export const WatchController = memo(function WatchController({
                 </button>
               </div>
 
-              {/* Interactive Touch Seek Bar (updates locally on drag, commits single command on release) */}
+              {/* Interactive Touch Seek Bar (GPU scaleX + translate3d — zero layout thrash on drag) */}
               <div className="px-[56px]" data-no-swipe="true">
                 <div
                   ref={seekBarRef}
@@ -1504,8 +2350,8 @@ export const WatchController = memo(function WatchController({
                   aria-valuemax={playback.track.durationMs}
                   aria-valuenow={effectiveProgressMs}
                   onMouseDown={handleSeekMouseDown}
-                  onTouchStart={handleSeekTouch}
-                  onTouchMove={handleSeekTouch}
+                  onTouchStart={handleSeekTouchStart}
+                  onTouchMove={handleSeekTouchMove}
                   onTouchEnd={handleSeekTouchEnd}
                   onTouchCancel={handleSeekTouchEnd}
                   onKeyDown={(e) => {
@@ -1516,17 +2362,26 @@ export const WatchController = memo(function WatchController({
                 >
                   <div className="relative w-full h-[6px] rounded-full bg-white/16 overflow-visible">
                     <div
-                      className="h-full rounded-full bg-[#1DB954]"
-                      style={{ width: `${progressRatio * 100}%` }}
-                    />
-                    <div
-                      className="absolute w-[15px] h-[15px] rounded-full bg-white shadow-md"
+                      className="w-full h-full rounded-full bg-[#1DB954]"
                       style={{
-                        left: `${progressRatio * 100}%`,
-                        top: '50%',
-                        transform: 'translate(-50%, -50%)',
+                        transform: `scaleX(${progressRatio})`,
+                        transformOrigin: 'left center',
+                        WebkitTransform: `scaleX(${progressRatio})`,
+                        WebkitTransformOrigin: 'left center',
                       }}
                     />
+                    <div
+                      className="pointer-events-none absolute inset-0"
+                      style={{
+                        transform: `translate3d(${progressRatio * 100}%, 0, 0)`,
+                        WebkitTransform: `translate3d(${progressRatio * 100}%, 0, 0)`,
+                      }}
+                    >
+                      <div
+                        className="w-[15px] h-[15px] rounded-full bg-white shadow-md"
+                        style={{ marginLeft: '-7.5px', marginTop: '-4.5px' }}
+                      />
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1547,13 +2402,15 @@ export const WatchController = memo(function WatchController({
                   onClick={handleTogglePlay}
                   aria-label={playback.isPlaying ? 'Pause' : 'Play'}
                   style={{ marginLeft: '32px', marginRight: '32px' }}
-                  className="w-[80px] h-[80px] rounded-full bg-[#1DB954] hover:bg-[#1ED760] active:scale-92 text-black flex items-center justify-center shadow-[0_8px_24px_rgba(29,185,84,0.34)] transition-[transform,background-color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                  className="w-[80px] h-[80px] rounded-full bg-[#1DB954] hover:bg-[#1ED760] active:scale-92 text-black flex items-center justify-center shadow-[0_8px_24px_rgba(29,185,84,0.34)] transition-[transform,background-color] duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                 >
-                  {playback.isPlaying ? (
-                    <Pause className="w-9 h-9 fill-current" />
-                  ) : (
-                    <Play className="w-9 h-9 fill-current translate-x-0.5" />
-                  )}
+                  <span key={playback.isPlaying ? 'now-pause' : 'now-play'} className="watch-icon-pop flex items-center justify-center">
+                    {playback.isPlaying ? (
+                      <Pause className="w-9 h-9 fill-current" />
+                    ) : (
+                      <Play className="w-9 h-9 fill-current translate-x-0.5" />
+                    )}
+                  </span>
                 </button>
 
                 <button
@@ -1666,36 +2523,67 @@ export const WatchController = memo(function WatchController({
 
           {/* SCREEN 2: PLAYLISTS (with Liked Songs pinned on top) & QUEUE */}
           {screen === 'queue' && (
-            <div className="w-full h-full flex flex-col pt-[26px] pb-[24px]">
+            <div className="watch-screen-enter w-full h-full flex flex-col pt-[26px] pb-[24px]">
               {libraryTab === 'playlists' && activePlaylistView !== null ? (
-                <div className="text-center px-[76px] pb-2.5">
-                  <h2 className="text-[17px] font-bold text-white truncate">
-                    {activePlaylistView === 'liked' ? 'Liked Songs' : activePlaylistView.name}
-                  </h2>
+                <div className="text-center px-[72px] pb-2.5">
+                  <div className="flex items-center justify-center space-x-2">
+                    <h2 className="text-[17px] font-bold text-white truncate max-w-[235px]">
+                      {activePlaylistView === 'liked' ? 'Liked Songs' : activePlaylistView.name}
+                    </h2>
+                    <button
+                      type="button"
+                      disabled={
+                        activePlaylistView === 'liked' ? likedLoading : playlistTracksLoading
+                      }
+                      onClick={
+                        activePlaylistView === 'liked'
+                          ? handleResetLikedToTop
+                          : handleResetPlaylistToTop
+                      }
+                      aria-label="Refresh track list"
+                      title="Refresh from top"
+                      className="w-[30px] h-[30px] rounded-full bg-white/[0.09] hover:bg-white/[0.17] text-[#C8CFD9] hover:text-white flex items-center justify-center shrink-0 active:scale-90 transition-colors"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${
+                          (activePlaylistView === 'liked' ? likedLoading : playlistTracksLoading)
+                            ? 'animate-spin text-[#1DB954]'
+                            : ''
+                        }`}
+                      />
+                    </button>
+                  </div>
                   <p className="mt-0.5 text-[12px] text-[#969FAE] truncate">
-                    <span className="font-mono tabular-nums">
-                      {activePlaylistView === 'liked' ? likedTotal : playlistTotal}
-                    </span>{' '}
-                    tracks
+                    <span className="font-mono tabular-nums">{activeTrackRangeLabel}</span>
                     <span className="mx-1.5 text-white/30">·</span>
                     <span>{targetDeviceLabel}</span>
                   </p>
                 </div>
               ) : (
                 <>
-                  <div className="flex items-center justify-center px-[76px] pb-2">
-                    <div className="flex items-center p-1 rounded-xl bg-white/[0.09]">
+                  <div className="flex items-center justify-center space-x-2 px-[70px] pb-2">
+                    <div className="relative flex items-center p-1 rounded-xl bg-white/[0.09] w-[196px]">
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute top-1 bottom-1 left-1 rounded-lg bg-[#1DB954] transition-transform duration-200 ease-out"
+                        style={{
+                          width: 'calc(50% - 4px)',
+                          transform: libraryTab === 'queue' ? 'translate3d(100%, 0, 0)' : 'translate3d(0%, 0, 0)',
+                          WebkitTransform: libraryTab === 'queue' ? 'translate3d(100%, 0, 0)' : 'translate3d(0%, 0, 0)',
+                        }}
+                      />
                       <button
                         type="button"
                         onClick={() => {
+                          if (libraryTab !== 'playlists') libraryNavDirRef.current = 'tab';
                           setLibraryTab('playlists');
                           setActivePlaylistView(null);
                           onRefreshPlaylists();
                           onRefreshLiked();
                         }}
-                        className={`min-h-[40px] px-4 rounded-lg text-[14px] font-semibold transition-colors whitespace-nowrap ${
+                        className={`relative z-10 flex-1 min-h-[40px] px-3 rounded-lg text-[14px] font-semibold transition-colors duration-150 whitespace-nowrap ${
                           libraryTab === 'playlists'
-                            ? 'bg-[#1DB954] text-black'
+                            ? 'text-black'
                             : 'text-[#C2C9D4] hover:text-white'
                         }`}
                       >
@@ -1704,19 +2592,51 @@ export const WatchController = memo(function WatchController({
                       <button
                         type="button"
                         onClick={() => {
+                          if (libraryTab !== 'queue') libraryNavDirRef.current = 'tab';
                           setLibraryTab('queue');
                           setActivePlaylistView(null);
                           onRefreshQueue();
                         }}
-                        className={`min-h-[40px] px-4 rounded-lg text-[14px] font-semibold transition-colors whitespace-nowrap ${
+                        className={`relative z-10 flex-1 min-h-[40px] px-3 rounded-lg text-[14px] font-semibold transition-colors duration-150 whitespace-nowrap ${
                           libraryTab === 'queue'
-                            ? 'bg-[#1DB954] text-black'
+                            ? 'text-black'
                             : 'text-[#C2C9D4] hover:text-white'
                         }`}
                       >
                         Queue
                       </button>
                     </div>
+
+                    <button
+                      type="button"
+                      disabled={
+                        libraryTab === 'playlists'
+                          ? playlistsLoading || likedLoading
+                          : queueLoading
+                      }
+                      onClick={() => {
+                        triggerWatchHaptic(10);
+                        if (libraryTab === 'playlists') {
+                          onRefreshPlaylists(true);
+                          onRefreshLiked(true);
+                        } else {
+                          onRefreshQueue(true);
+                        }
+                      }}
+                      aria-label={libraryTab === 'playlists' ? 'Refresh playlists' : 'Refresh queue'}
+                      title={libraryTab === 'playlists' ? 'Refresh playlists' : 'Refresh queue'}
+                      className="w-[40px] h-[40px] rounded-xl bg-white/[0.09] hover:bg-white/[0.17] text-[#C8CFD9] hover:text-white flex items-center justify-center shrink-0 active:scale-90 transition-colors"
+                    >
+                      <RefreshCw
+                        className={`w-4 h-4 ${
+                          (libraryTab === 'playlists'
+                            ? playlistsLoading || likedLoading
+                            : queueLoading)
+                            ? 'animate-spin text-[#1DB954]'
+                            : ''
+                        }`}
+                      />
+                    </button>
                   </div>
                   <div className="text-center pb-2 px-[76px] text-[12px] text-[#969FAE] truncate">
                     {libraryTab === 'playlists' ? (
@@ -1743,293 +2663,91 @@ export const WatchController = memo(function WatchController({
                 onScroll={(e) => {
                   savedScrollTopRef.current[activeLibraryScrollKey] = e.currentTarget.scrollTop;
                 }}
-                className="relative watch-scroll flex-1 overflow-y-auto pl-[68px] pr-[34px] pb-[58px] space-y-2.5"
+                className={`relative watch-scroll flex-1 overflow-y-auto pl-[68px] pr-[34px] pb-[58px] space-y-2.5 ${
+                  libraryTab === 'playlists' && activePlaylistView !== null
+                    ? 'watch-drill-enter'
+                    : libraryNavDirRef.current === 'back'
+                      ? 'watch-drill-back'
+                      : libraryNavDirRef.current === 'tab'
+                        ? 'watch-screen-enter'
+                        : ''
+                }`}
               >
                 {libraryTab === 'playlists' ? (
                   activePlaylistView === null ? (
-                    <>
-                      {/* TOP PINNED ITEM: LIKED SONGS */}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActivePlaylistView('liked');
-                          onRefreshLiked();
-                        }}
-                        className="w-full min-h-[66px] px-3 py-2.5 rounded-2xl bg-[#1DB954]/18 ring-1 ring-[#1DB954]/45 hover:bg-[#1DB954]/24 flex items-center space-x-3 text-left transition-colors active:scale-[0.98]"
-                      >
-                        <div className="w-[46px] h-[46px] rounded-xl bg-[#1DB954] flex items-center justify-center shrink-0 text-black">
-                          <Heart className="w-6 h-6 fill-current" />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <p className="text-[16px] font-bold text-white truncate">Liked Songs</p>
-                          <p className="text-[13px] text-[#C2F0D2] truncate">
-                            {likedTotal} saved tracks
-                          </p>
-                        </div>
-                        <ChevronRight className="w-5 h-5 text-[#1DB954] shrink-0" />
-                      </button>
-
-                      {/* RECONNECT NOTICE IF OLD TOKEN LACKS PLAYLIST SCOPE */}
-                      {playlistsNeedsReconnect && isLiveMode && (
-                        <button
-                          type="button"
-                          onClick={onConnectSpotify}
-                          className="w-full min-h-[54px] px-3 py-2 rounded-2xl bg-white/[0.08] border border-[#1DB954]/45 text-center text-[13px] font-semibold text-[#1DB954] hover:bg-white/[0.12] transition-colors"
-                        >
-                          Reconnect Spotify to load Playlists
-                        </button>
-                      )}
-
-                      {/* USER PLAYLISTS */}
-                      {playlistsLoading && playlists.length === 0 ? (
-                        <div className="py-8 flex flex-col items-center justify-center space-y-2 text-[#A4ACB8]">
-                          <Loader2 className="w-6 h-6 animate-spin text-[#1DB954]" />
-                          <span className="text-[13px]">Loading Playlists...</span>
-                        </div>
-                      ) : playlists.length === 0 && !playlistsNeedsReconnect ? (
-                        <div className="py-6 px-3 text-center text-[13px] text-[#969FAE]">
-                          No playlists found in your Spotify library.
-                        </div>
-                      ) : (
-                        playlists.map((pl) => (
-                          <button
-                            key={pl.id}
-                            type="button"
-                            onClick={() => {
-                              setActivePlaylistView(pl);
-                              onOpenPlaylist(pl.id);
-                            }}
-                            className="w-full min-h-[66px] px-3 py-2.5 rounded-2xl bg-white/[0.07] hover:bg-white/[0.13] flex items-center space-x-3 text-left transition-colors active:scale-[0.98]"
-                          >
-                            <div className="w-[46px] h-[46px] rounded-xl overflow-hidden shrink-0 bg-white/[0.08]">
-                              <AlbumArt
-                                src={pl.artworkUrl}
-                                alt={pl.name}
-                                btSize={84}
-                                lazy
-                                className="w-full h-full"
-                              />
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <p className="text-[16px] font-semibold text-white truncate">
-                                {pl.name}
-                              </p>
-                              <p className="text-[13px] text-[#A4ACB8] truncate">
-                                {pl.trackCount} {pl.trackCount === 1 ? 'track' : 'tracks'}
-                              </p>
-                            </div>
-                            <ChevronRight className="w-5 h-5 text-[#969FAE] shrink-0" />
-                          </button>
-                        ))
-                      )}
-                    </>
+                    <PlaylistsRootList
+                      likedTotal={likedTotal}
+                      playlists={playlists}
+                      playlistsLoading={playlistsLoading}
+                      playlistsNeedsReconnect={playlistsNeedsReconnect}
+                      isLiveMode={isLiveMode}
+                      onOpenLiked={handleOpenLikedRoot}
+                      onOpenPlaylist={handleOpenPlaylistRoot}
+                      onConnectSpotify={onConnectSpotify}
+                    />
                   ) : activePlaylistView === 'liked' ? (
-                    /* LIKED SONGS TRACK LIST */
-                    likedLoading && likedTracks.length === 0 ? (
-                      <div className="py-12 flex flex-col items-center justify-center space-y-2 text-[#A4ACB8]">
-                        <Loader2 className="w-6 h-6 animate-spin text-[#1DB954]" />
-                        <span className="text-[13px]">Loading Liked Songs...</span>
-                      </div>
-                    ) : likedTracks.length === 0 ? (
-                      <div className="py-10 px-4 text-center text-[13px] text-[#A4ACB8]">
-                        {isLiveMode
+                    /* LIKED SONGS TRACK LIST (Memoized — zero re-renders on 1s progress ticks) */
+                    <TrackListView
+                      tracks={likedTracks}
+                      currentTrackId={playback.track.id}
+                      currentTrackTitle={playback.track.title}
+                      currentTrackArtist={playback.track.artist}
+                      loading={likedLoading}
+                      loadingMore={likedLoadingMore}
+                      loadingPrev={likedLoadingPrev}
+                      hasMore={likedHasMore}
+                      hasPrev={likedHasPrev}
+                      loadingLabel="Loading Liked Songs..."
+                      emptyMessage={
+                        isLiveMode
                           ? 'No Liked Songs found in your Spotify library.'
-                          : 'Tap the heart on a track or connect Spotify to browse your Liked Songs.'}
-                      </div>
-                    ) : (
-                      <>
-                        {likedTracks.map((item, idx) => {
-                          const isCurrent = isSameTrack(item, playback.track);
-                          return (
-                            <button
-                              key={item.id}
-                              type="button"
-                              data-track-current={isCurrent ? 'true' : undefined}
-                              onClick={() => {
-                                triggerWatchHaptic(12);
-                                setPlayingOrigin('liked');
-                                onSelectTrack(item, likedTracks.slice(idx + 1, idx + 25));
-                                setScreen('player');
-                              }}
-                              className={`w-full min-h-[66px] px-3 py-2.5 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
-                                isCurrent
-                                  ? 'bg-[#1DB954]/18 ring-1 ring-[#1DB954]/45'
-                                  : 'bg-white/[0.07] hover:bg-white/[0.12]'
-                              }`}
-                            >
-                              <div className="w-[46px] h-[46px] rounded-xl overflow-hidden shrink-0">
-                                <AlbumArt
-                                  src={item.artworkUrl}
-                                  alt={item.title}
-                                  btSize={84}
-                                  lazy
-                                  className="w-full h-full"
-                                />
-                              </div>
-                              <div className="min-w-0 flex-1">
-                                <p
-                                  className={`text-[15px] font-semibold truncate ${
-                                    isCurrent ? 'text-[#1DB954]' : 'text-white'
-                                  }`}
-                                >
-                                  {item.title}
-                                </p>
-                                <p className="text-[13px] text-[#A4ACB8] truncate">{item.artist}</p>
-                              </div>
-                              <span className="font-mono tabular-nums text-[12px] text-[#969FAE] shrink-0">
-                                {formatTime(item.durationMs)}
-                              </span>
-                            </button>
-                          );
-                        })}
-
-                        {likedHasMore && (
-                          <button
-                            type="button"
-                            disabled={likedLoadingMore}
-                            onClick={onLoadMoreLiked}
-                            className="w-full min-h-[52px] mt-1 rounded-2xl bg-white/[0.09] hover:bg-white/[0.15] text-[14px] font-semibold text-white flex items-center justify-center space-x-2 transition-colors"
-                          >
-                            {likedLoadingMore ? (
-                              <>
-                                <Loader2 className="w-4 h-4 animate-spin text-[#1DB954]" />
-                                <span>Loading...</span>
-                              </>
-                            ) : (
-                              <span>Load more Liked Songs</span>
-                            )}
-                          </button>
-                        )}
-                      </>
-                    )
+                          : 'Tap the heart on a track or connect Spotify to browse your Liked Songs.'
+                      }
+                      loadMoreLabel="Load more Liked Songs"
+                      onSelectItem={handleSelectLikedItem}
+                      onLoadMore={handleLoadMoreLikedClick}
+                      onLoadPrevious={handleLoadPrevLikedClick}
+                      onBackToTop={handleResetLikedToTop}
+                    />
                   ) : (
-                    /* SELECTED PLAYLIST TRACK LIST */
-                    playlistTracksLoading && playlistTracks.length === 0 ? (
-                      <div className="py-12 flex flex-col items-center justify-center space-y-2 text-[#A4ACB8]">
-                        <Loader2 className="w-6 h-6 animate-spin text-[#1DB954]" />
-                        <span className="text-[13px]">Loading tracks...</span>
-                      </div>
-                    ) : playlistTracks.length === 0 ? (
-                      <div className="py-10 px-4 text-center text-[13px] text-[#A4ACB8]">
-                        No playable tracks in this playlist.
-                      </div>
-                    ) : (
-                      <>
-                        {playlistTracks.map((item, idx) => {
-                          const isCurrent = isSameTrack(item, playback.track);
-                          return (
-                            <button
-                              key={`${item.id}-${idx}`}
-                              type="button"
-                              data-track-current={isCurrent ? 'true' : undefined}
-                              onClick={() => {
-                                triggerWatchHaptic(12);
-                                setPlayingOrigin({ type: 'playlist', playlist: activePlaylistView });
-                                onSelectTrack(
-                                  item,
-                                  playlistTracks.slice(idx + 1, idx + 25),
-                                  activePlaylistView.uri
-                                );
-                                setScreen('player');
-                              }}
-                              className={`w-full min-h-[66px] px-3 py-2.5 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
-                                isCurrent
-                                  ? 'bg-[#1DB954]/18 ring-1 ring-[#1DB954]/45'
-                                  : 'bg-white/[0.07] hover:bg-white/[0.12]'
-                              }`}
-                            >
-                              <div className="w-[46px] h-[46px] rounded-xl overflow-hidden shrink-0">
-                                <AlbumArt
-                                  src={item.artworkUrl}
-                                  alt={item.title}
-                                  btSize={84}
-                                  lazy
-                                  className="w-full h-full"
-                                />
-                              </div>
-                              <div className="min-w-0 flex-1">
-                                <p
-                                  className={`text-[15px] font-semibold truncate ${
-                                    isCurrent ? 'text-[#1DB954]' : 'text-white'
-                                  }`}
-                                >
-                                  {item.title}
-                                </p>
-                                <p className="text-[13px] text-[#A4ACB8] truncate">{item.artist}</p>
-                              </div>
-                              <span className="font-mono tabular-nums text-[12px] text-[#969FAE] shrink-0">
-                                {formatTime(item.durationMs)}
-                              </span>
-                            </button>
-                          );
-                        })}
-
-                        {playlistHasMore && (
-                          <button
-                            type="button"
-                            disabled={playlistTracksLoadingMore}
-                            onClick={() => onLoadMorePlaylistTracks(activePlaylistView.id)}
-                            className="w-full min-h-[52px] mt-1 rounded-2xl bg-white/[0.09] hover:bg-white/[0.15] text-[14px] font-semibold text-white flex items-center justify-center space-x-2 transition-colors"
-                          >
-                            {playlistTracksLoadingMore ? (
-                              <>
-                                <Loader2 className="w-4 h-4 animate-spin text-[#1DB954]" />
-                                <span>Loading...</span>
-                              </>
-                            ) : (
-                              <span>Load more tracks</span>
-                            )}
-                          </button>
-                        )}
-                      </>
-                    )
+                    /* SELECTED PLAYLIST TRACK LIST (Memoized — zero re-renders on 1s progress ticks) */
+                    <TrackListView
+                      tracks={playlistTracks}
+                      currentTrackId={playback.track.id}
+                      currentTrackTitle={playback.track.title}
+                      currentTrackArtist={playback.track.artist}
+                      loading={playlistTracksLoading}
+                      loadingMore={playlistTracksLoadingMore}
+                      loadingPrev={playlistTracksLoadingPrev}
+                      hasMore={playlistHasMore}
+                      hasPrev={playlistHasPrev}
+                      loadingLabel="Loading tracks..."
+                      emptyMessage="No playable tracks in this playlist."
+                      loadMoreLabel="Load more tracks"
+                      onSelectItem={handleSelectPlaylistItem}
+                      onLoadMore={handleLoadMorePlaylistClick}
+                      onLoadPrevious={handleLoadPrevPlaylistClick}
+                      onBackToTop={handleResetPlaylistToTop}
+                    />
                   )
                 ) : (
-                  /* QUEUE TAB */
-                  queue.map((item, idx) => {
-                    const isCurrent = isSameTrack(item, playback.track);
-                    return (
-                      <button
-                        key={`${item.id}-${idx}`}
-                        type="button"
-                        data-track-current={isCurrent ? 'true' : undefined}
-                        onClick={() => {
-                          triggerWatchHaptic(12);
-                          setPlayingOrigin('queue');
-                          onSelectTrack(item, queue.slice(idx + 1, idx + 25));
-                          setScreen('player');
-                        }}
-                        className={`w-full min-h-[66px] px-3 py-2.5 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
-                          isCurrent
-                            ? 'bg-[#1DB954]/18 ring-1 ring-[#1DB954]/45'
-                            : 'bg-white/[0.07] hover:bg-white/[0.12]'
-                        }`}
-                      >
-                        <div className="w-[46px] h-[46px] rounded-xl overflow-hidden shrink-0">
-                          <AlbumArt
-                            src={item.artworkUrl}
-                            alt={item.title}
-                            btSize={84}
-                            lazy
-                            className="w-full h-full"
-                          />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <p
-                            className={`text-[15px] font-semibold truncate ${
-                              isCurrent ? 'text-[#1DB954]' : 'text-white'
-                            }`}
-                          >
-                            {item.title}
-                          </p>
-                          <p className="text-[13px] text-[#A4ACB8] truncate">{item.artist}</p>
-                        </div>
-                        <span className="font-mono tabular-nums text-[12px] text-[#969FAE] shrink-0">
-                          {formatTime(item.durationMs)}
-                        </span>
-                      </button>
-                    );
-                  })
+                  /* QUEUE TAB (Memoized — zero re-renders on 1s progress ticks) */
+                  <TrackListView
+                    tracks={queue}
+                    currentTrackId={playback.track.id}
+                    currentTrackTitle={playback.track.title}
+                    currentTrackArtist={playback.track.artist}
+                    loading={queueLoading}
+                    loadingLabel="Loading Queue..."
+                    emptyMessage={
+                      isLiveMode
+                        ? 'No upcoming tracks in queue.'
+                        : btStatus.connected
+                          ? 'Connect Spotify to browse Queue.'
+                          : 'No upcoming tracks in queue.'
+                    }
+                    onSelectItem={handleSelectQueueItem}
+                  />
                 )}
               </div>
             </div>
@@ -2037,7 +2755,7 @@ export const WatchController = memo(function WatchController({
 
           {/* SCREEN 3: SEARCH WITH CIRCULAR-SAFE IN-APP WATCH KEYBOARD (Avoids Android 8.0 Fullscreen IME) */}
           {screen === 'search' && (
-            <div className="w-full h-full flex flex-col pt-[24px] pb-[20px]">
+            <div className="watch-screen-enter w-full h-full flex flex-col pt-[24px] pb-[20px]">
               {/* Top Header + Keyboard Mode Switcher */}
               <div className="text-center px-[76px] pb-2">
                 <div className="flex items-center justify-center space-x-2">
@@ -2151,7 +2869,7 @@ export const WatchController = memo(function WatchController({
               {/* CIRCULAR-SAFE BUILT-IN WATCH KEYBOARD (Zero fullscreen hijack, zero bezel cutoff!) */}
               {showWatchKeyboard && !useSystemKeyboard ? (
                 <div
-                  className="flex-1 flex flex-col items-center justify-between pt-1 pb-2"
+                  className="watch-keyboard-enter flex-1 flex flex-col items-center justify-between pt-1 pb-2"
                   data-no-swipe="true"
                 >
                   {/* Live preview status strip */}
@@ -2180,7 +2898,7 @@ export const WatchController = memo(function WatchController({
                           key={key}
                           type="button"
                           onClick={() => handleWatchKeyPress(key)}
-                          className="w-[39px] h-[46px] rounded-xl bg-[#1C2028] active:bg-[#1DB954] active:text-black text-[17px] font-semibold text-white flex items-center justify-center"
+                          className="w-[39px] h-[46px] rounded-xl bg-[#1C2028] active:bg-[#1DB954] active:text-black active:scale-90 transition-transform duration-100 text-[17px] font-semibold text-white flex items-center justify-center"
                         >
                           {key}
                         </button>
@@ -2194,7 +2912,7 @@ export const WatchController = memo(function WatchController({
                           key={key}
                           type="button"
                           onClick={() => handleWatchKeyPress(key)}
-                          className="w-[42px] h-[46px] rounded-xl bg-[#1C2028] active:bg-[#1DB954] active:text-black text-[17px] font-semibold text-white flex items-center justify-center"
+                          className="w-[42px] h-[46px] rounded-xl bg-[#1C2028] active:bg-[#1DB954] active:text-black active:scale-90 transition-transform duration-100 text-[17px] font-semibold text-white flex items-center justify-center"
                         >
                           {key}
                         </button>
@@ -2208,7 +2926,7 @@ export const WatchController = memo(function WatchController({
                           key={key}
                           type="button"
                           onClick={() => handleWatchKeyPress(key)}
-                          className="w-[42px] h-[46px] rounded-xl bg-[#1C2028] active:bg-[#1DB954] active:text-black text-[17px] font-semibold text-white flex items-center justify-center"
+                          className="w-[42px] h-[46px] rounded-xl bg-[#1C2028] active:bg-[#1DB954] active:text-black active:scale-90 transition-transform duration-100 text-[17px] font-semibold text-white flex items-center justify-center"
                         >
                           {key}
                         </button>
@@ -2217,7 +2935,7 @@ export const WatchController = memo(function WatchController({
                         type="button"
                         onClick={handleWatchBackspace}
                         aria-label="Backspace"
-                        className="w-[52px] h-[46px] rounded-xl bg-[#2A303C] active:bg-white/25 text-white flex items-center justify-center"
+                        className="w-[52px] h-[46px] rounded-xl bg-[#2A303C] active:bg-white/25 active:scale-90 transition-transform duration-100 text-white flex items-center justify-center"
                       >
                         <Delete className="w-5 h-5" />
                       </button>
@@ -2228,21 +2946,21 @@ export const WatchController = memo(function WatchController({
                       <button
                         type="button"
                         onClick={() => setKeyboardNumbersMode((prev) => !prev)}
-                        className="w-[60px] h-[46px] rounded-xl bg-[#2A303C] active:bg-white/25 text-[14px] font-semibold text-white flex items-center justify-center"
+                        className="w-[60px] h-[46px] rounded-xl bg-[#2A303C] active:bg-white/25 active:scale-92 transition-transform duration-100 text-[14px] font-semibold text-white flex items-center justify-center"
                       >
                         {keyboardNumbersMode ? 'ABC' : '123'}
                       </button>
                       <button
                         type="button"
                         onClick={() => handleWatchKeyPress(' ')}
-                        className="w-[132px] h-[46px] rounded-xl bg-[#1C2028] active:bg-white/20 text-[14px] font-medium text-[#C8CFD9] flex items-center justify-center"
+                        className="w-[132px] h-[46px] rounded-xl bg-[#1C2028] active:bg-white/20 active:scale-95 transition-transform duration-100 text-[14px] font-medium text-[#C8CFD9] flex items-center justify-center"
                       >
                         Space
                       </button>
                       <button
                         type="button"
                         onClick={() => submitSearchNow()}
-                        className="w-[86px] h-[46px] rounded-xl bg-[#1DB954] active:bg-[#1ED760] text-[15px] font-bold text-black flex items-center justify-center"
+                        className="w-[86px] h-[46px] rounded-xl bg-[#1DB954] active:bg-[#1ED760] active:scale-92 transition-transform duration-100 text-[15px] font-bold text-black flex items-center justify-center"
                       >
                         Go
                       </button>
@@ -2330,48 +3048,14 @@ export const WatchController = memo(function WatchController({
                       No tracks found for &ldquo;{searchQuery.trim()}&rdquo;.
                     </div>
                   ) : (
-                    searchResults.map((item) => {
-                      const isCurrent = isSameTrack(item, playback.track);
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => {
-                            triggerWatchHaptic(12);
-                            setPlayingOrigin('search');
-                            setRecentSearches(saveRecentSearch(searchQuery));
-                            onSelectTrack(item);
-                            setScreen('player');
-                          }}
-                          className={`w-full min-h-[66px] px-3 py-2.5 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
-                            isCurrent
-                              ? 'bg-[#1DB954]/18 ring-1 ring-[#1DB954]/45'
-                              : 'bg-white/[0.07] hover:bg-white/[0.12]'
-                          }`}
-                        >
-                          <div className="w-[46px] h-[46px] rounded-xl overflow-hidden shrink-0">
-                            <AlbumArt
-                              src={item.artworkUrl}
-                              alt={item.title}
-                              btSize={84}
-                              lazy
-                              className="w-full h-full"
-                            />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <p
-                              className={`text-[15px] font-semibold truncate ${
-                                isCurrent ? 'text-[#1DB954]' : 'text-white'
-                              }`}
-                            >
-                              {item.title}
-                            </p>
-                            <p className="text-[13px] text-[#A4ACB8] truncate">{item.artist}</p>
-                          </div>
-                          <Play className="w-5 h-5 text-[#1DB954] fill-current shrink-0" />
-                        </button>
-                      );
-                    })
+                    <TrackListView
+                      tracks={searchResults}
+                      currentTrackId={playback.track.id}
+                      currentTrackTitle={playback.track.title}
+                      currentTrackArtist={playback.track.artist}
+                      actionStyle="play"
+                      onSelectItem={handleSelectSearchItem}
+                    />
                   )}
                 </div>
               )}
@@ -2380,21 +3064,21 @@ export const WatchController = memo(function WatchController({
 
           {/* SCREEN 4: VOLUME DIAL (376.58 PPI recalibrated touch bar + big targets) */}
           {screen === 'volume' && (
-            <div className="w-full h-full flex flex-col justify-between pt-[26px] pb-[30px] px-[70px]">
+            <div className="watch-screen-enter w-full h-full flex flex-col justify-between pt-[26px] pb-[30px] px-[70px]">
               <div className="text-center">
                 <h2 className="text-[18px] font-bold text-white">Volume</h2>
               </div>
 
               <div className="flex flex-col items-center">
                 <span className="font-mono tabular-nums text-[58px] font-semibold leading-none text-white">
-                  {playback.volumePercent}
+                  {effectiveVolumePercent}
                   <span className="text-[24px] text-[#A4ACB8] ml-1">%</span>
                 </span>
                 <p className="mt-2.5 text-[14px] text-[#969FAE] truncate max-w-[240px]">
                   {targetDeviceLabel}
                 </p>
 
-                {/* Custom Touch-Accurate Volume Bar */}
+                {/* Custom Touch-Accurate Volume Bar (60fps rAF drag + 150ms GPU glide on 5% button taps) */}
                 <div className="w-full max-w-[260px] mt-5" data-no-swipe="true">
                   <div
                     ref={volumeBarRef}
@@ -2403,10 +3087,12 @@ export const WatchController = memo(function WatchController({
                     aria-label="Volume slider"
                     aria-valuemin={0}
                     aria-valuemax={100}
-                    aria-valuenow={playback.volumePercent}
+                    aria-valuenow={effectiveVolumePercent}
                     onMouseDown={handleVolumeMouseDown}
-                    onTouchStart={handleVolumeTouch}
-                    onTouchMove={handleVolumeTouch}
+                    onTouchStart={handleVolumeTouchStart}
+                    onTouchMove={handleVolumeTouchMove}
+                    onTouchEnd={handleVolumeTouchEnd}
+                    onTouchCancel={handleVolumeTouchEnd}
                     onKeyDown={(e) => {
                       if (e.key === 'ArrowRight' || e.key === 'ArrowUp') onAdjustVolume(5);
                       if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') onAdjustVolume(-5);
@@ -2415,17 +3101,30 @@ export const WatchController = memo(function WatchController({
                   >
                     <div className="relative w-full h-[10px] rounded-full bg-white/16 overflow-visible">
                       <div
-                        className="h-full rounded-full bg-[#1DB954]"
-                        style={{ width: `${playback.volumePercent}%` }}
-                      />
-                      <div
-                        className="absolute w-[22px] h-[22px] rounded-full bg-white shadow-md ring-2 ring-[#1DB954]"
+                        className={`w-full h-full rounded-full bg-[#1DB954] ${
+                          draggingVolumePercent !== null ? '' : 'transition-transform duration-150 ease-out'
+                        }`}
                         style={{
-                          left: `${playback.volumePercent}%`,
-                          top: '50%',
-                          transform: 'translate(-50%, -50%)',
+                          transform: `scaleX(${effectiveVolumePercent / 100})`,
+                          transformOrigin: 'left center',
+                          WebkitTransform: `scaleX(${effectiveVolumePercent / 100})`,
+                          WebkitTransformOrigin: 'left center',
                         }}
                       />
+                      <div
+                        className={`pointer-events-none absolute inset-0 ${
+                          draggingVolumePercent !== null ? '' : 'transition-transform duration-150 ease-out'
+                        }`}
+                        style={{
+                          transform: `translate3d(${effectiveVolumePercent}%, 0, 0)`,
+                          WebkitTransform: `translate3d(${effectiveVolumePercent}%, 0, 0)`,
+                        }}
+                      >
+                        <div
+                          className="w-[22px] h-[22px] rounded-full bg-white shadow-md ring-2 ring-[#1DB954]"
+                          style={{ marginLeft: '-11px', marginTop: '-6px' }}
+                        />
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -2436,10 +3135,10 @@ export const WatchController = memo(function WatchController({
                     type="button"
                     onClick={() => {
                       triggerWatchHaptic(10);
-                      onAdjustVolume(-10);
+                      onAdjustVolume(-5);
                     }}
-                    aria-label="Decrease volume"
-                    className="w-[66px] h-[66px] rounded-full bg-white/[0.1] hover:bg-white/[0.17] active:scale-90 flex items-center justify-center text-white transition-transform"
+                    aria-label="Decrease volume by 5 percent"
+                    className="w-[66px] h-[66px] rounded-full bg-white/[0.1] hover:bg-white/[0.17] active:scale-90 flex items-center justify-center text-white transition-[transform,background-color] duration-150 ease-out"
                   >
                     <Minus className="w-7 h-7" />
                   </button>
@@ -2447,14 +3146,14 @@ export const WatchController = memo(function WatchController({
                   <button
                     type="button"
                     onClick={handleToggleMute}
-                    aria-label={playback.volumePercent === 0 ? 'Unmute' : 'Mute'}
-                    className={`w-[58px] h-[58px] rounded-full flex items-center justify-center active:scale-90 transition-colors ${
-                      playback.volumePercent === 0
+                    aria-label={effectiveVolumePercent === 0 ? 'Unmute' : 'Mute'}
+                    className={`w-[58px] h-[58px] rounded-full flex items-center justify-center active:scale-90 transition-[transform,background-color] duration-150 ease-out ${
+                      effectiveVolumePercent === 0
                         ? 'bg-[#1DB954] text-black'
                         : 'bg-white/[0.09] text-white hover:bg-white/[0.16]'
                     }`}
                   >
-                    {playback.volumePercent === 0 ? (
+                    {effectiveVolumePercent === 0 ? (
                       <VolumeX className="w-6 h-6" />
                     ) : (
                       <Volume2 className="w-6 h-6" />
@@ -2465,10 +3164,10 @@ export const WatchController = memo(function WatchController({
                     type="button"
                     onClick={() => {
                       triggerWatchHaptic(10);
-                      onAdjustVolume(10);
+                      onAdjustVolume(5);
                     }}
-                    aria-label="Increase volume"
-                    className="w-[66px] h-[66px] rounded-full bg-white/[0.1] hover:bg-white/[0.17] active:scale-90 flex items-center justify-center text-white transition-transform"
+                    aria-label="Increase volume by 5 percent"
+                    className="w-[66px] h-[66px] rounded-full bg-white/[0.1] hover:bg-white/[0.17] active:scale-90 flex items-center justify-center text-white transition-[transform,background-color] duration-150 ease-out"
                   >
                     <Plus className="w-7 h-7" />
                   </button>
@@ -2497,7 +3196,7 @@ export const WatchController = memo(function WatchController({
 
           {/* SCREEN 5: DEVICES, BLUETOOTH HYBRID & SPOTIFY ACCOUNT */}
           {screen === 'devices' && (
-            <div className="w-full h-full flex flex-col pt-[26px] pb-[26px]">
+            <div className="watch-screen-enter w-full h-full flex flex-col pt-[26px] pb-[26px]">
               <div className="text-center px-[76px] pb-3">
                 <h2 className="text-[18px] font-bold text-white">Output & Modes</h2>
               </div>
@@ -2512,7 +3211,7 @@ export const WatchController = memo(function WatchController({
                       onToggleShuffle();
                     }}
                     aria-pressed={playback.shuffle}
-                    className={`min-h-[54px] px-3 rounded-2xl flex items-center justify-center space-x-2 text-[14px] font-semibold transition-colors active:scale-95 ${
+                    className={`min-h-[54px] px-3 rounded-2xl flex items-center justify-center space-x-2 text-[14px] font-semibold transition-[transform,background-color] duration-150 ease-out active:scale-95 ${
                       playback.shuffle
                         ? 'bg-[#1DB954] text-black'
                         : 'bg-white/[0.09] text-white hover:bg-white/[0.15]'
@@ -2528,7 +3227,7 @@ export const WatchController = memo(function WatchController({
                       triggerWatchHaptic(12);
                       onCycleRepeat();
                     }}
-                    className={`min-h-[54px] px-3 rounded-2xl flex items-center justify-center space-x-2 text-[14px] font-semibold transition-colors active:scale-95 ${
+                    className={`min-h-[54px] px-3 rounded-2xl flex items-center justify-center space-x-2 text-[14px] font-semibold transition-[transform,background-color] duration-150 ease-out active:scale-95 ${
                       playback.repeat !== 'off'
                         ? 'bg-[#1DB954] text-black'
                         : 'bg-white/[0.09] text-white hover:bg-white/[0.15]'
@@ -2569,7 +3268,7 @@ export const WatchController = memo(function WatchController({
                           triggerWatchHaptic(10);
                           setAutoAodSeconds(sec);
                         }}
-                        className={`min-h-[38px] rounded-xl text-[12px] font-semibold transition-colors active:scale-95 ${
+                        className={`min-h-[38px] rounded-xl text-[12px] font-semibold transition-[transform,background-color] duration-150 ease-out active:scale-95 ${
                           autoAodSeconds === sec
                             ? 'bg-[#1DB954] text-black'
                             : 'bg-black/55 text-[#C8CFD9] hover:text-white'
@@ -2581,7 +3280,7 @@ export const WatchController = memo(function WatchController({
                   </div>
                 </div>
 
-                {/* PHONE BLUETOOTH COMPANION (Offline Playback + Direct Galaxy S25 Volume + Spotify Bridge) */}
+                {/* PHONE BLUETOOTH COMPANION (Offline Playback + Direct Android Phone Volume + Spotify Bridge) */}
                 <div className="rounded-2xl bg-white/[0.07] border border-white/10 p-3 space-y-2.5">
                   <div className="flex items-center justify-between space-x-2">
                     <div className="flex items-center space-x-2 min-w-0">
@@ -2636,7 +3335,7 @@ export const WatchController = memo(function WatchController({
                     </button>
                   ) : !isNativeApp ? (
                     <p className="text-[12px] text-[#969FAE] leading-snug">
-                      Install both APKs (Watch + Phone Companion) to control Galaxy S25 volume &amp; music offline over Bluetooth.
+                      Install both APKs (Watch + Phone Companion) to control your Android phone&apos;s volume &amp; music offline over Bluetooth.
                     </p>
                   ) : (
                     <>
@@ -2647,7 +3346,7 @@ export const WatchController = memo(function WatchController({
                           setShowBtPicker((prev) => !prev);
                           onRefreshBtDevices();
                         }}
-                        className="w-full min-h-[46px] rounded-xl bg-[#1DB954] hover:bg-[#1ED760] disabled:opacity-60 text-black text-[13px] font-bold active:scale-95 transition-colors"
+                        className="w-full min-h-[46px] rounded-xl bg-[#1DB954] hover:bg-[#1ED760] disabled:opacity-60 text-black text-[13px] font-bold active:scale-95 transition-[transform,background-color] duration-150 ease-out"
                       >
                         {btStatus.connecting
                           ? 'Connecting...'
@@ -2665,7 +3364,7 @@ export const WatchController = memo(function WatchController({
                             </div>
                           ) : btPairedDevices.length === 0 ? (
                             <p className="text-[12px] text-[#969FAE] text-center py-2 leading-snug">
-                              No paired Bluetooth devices found. Pair your Galaxy S25 in Watch Bluetooth Settings first.
+                              No paired Bluetooth devices found. Pair your Android phone in Watch Bluetooth Settings first.
                             </p>
                           ) : (
                             btPairedDevices.map((dev) => (
@@ -2735,12 +3434,89 @@ export const WatchController = memo(function WatchController({
                   )}
                 </div>
 
+                {/* Optional Own Spotify Credentials (PKCE Client ID — syncs automatically from Spotty Companion too) */}
+                <div className="rounded-2xl bg-white/[0.07] border border-white/10 p-3 space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerWatchHaptic(10);
+                      setShowClientIdEditor((prev) => !prev);
+                    }}
+                    className="w-full flex items-center justify-between space-x-2 text-left"
+                  >
+                    <div className="flex items-center space-x-2 min-w-0">
+                      <KeyRound className={`w-4 h-4 shrink-0 ${customClientId ? 'text-[#1DB954]' : 'text-[#969FAE]'}`} />
+                      <div className="min-w-0">
+                        <p className="text-[13px] font-bold text-white truncate">Spotify App ID</p>
+                        <p className="text-[11px] text-[#969FAE] truncate font-mono">
+                          {customClientId
+                            ? `Custom (${customClientId.slice(0, 6)}…${customClientId.slice(-4)})`
+                            : hasDefaultClientId
+                              ? 'Default built-in credentials'
+                              : 'Tap to add your Client ID'}
+                        </p>
+                      </div>
+                    </div>
+                    <span className="text-[11px] font-semibold text-[#1DB954] shrink-0">
+                      {showClientIdEditor ? 'Hide' : 'Edit'}
+                    </span>
+                  </button>
+
+                  {showClientIdEditor && (
+                    <div className="space-y-2 pt-1" data-no-swipe="true">
+                      <p className="text-[11px] text-[#969FAE] leading-snug">
+                        Use your own Spotify Developer Client ID (PKCE, no secret). Set Redirect URI to{' '}
+                        <span className="font-mono text-[#D5DBE3]">pulse466://callback</span>.
+                      </p>
+                      <input
+                        type="text"
+                        value={clientIdDraft}
+                        onChange={(e) => setClientIdDraft(e.target.value)}
+                        placeholder="Paste 32-char Client ID"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        aria-label="Custom Spotify Client ID"
+                        className="w-full h-[42px] px-3 rounded-xl bg-black/70 border border-white/15 focus:border-[#1DB954] focus:outline-none text-[13px] font-mono text-white placeholder:text-[#6E7785]"
+                      />
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerWatchHaptic(12);
+                            const ok = onSaveCustomClientId(clientIdDraft);
+                            if (ok) setShowClientIdEditor(false);
+                          }}
+                          className="min-h-[40px] rounded-xl bg-[#1DB954] hover:bg-[#1ED760] text-[12px] font-bold text-black active:scale-95 transition-[transform,background-color] duration-150 ease-out"
+                        >
+                          Save ID
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerWatchHaptic(10);
+                            setClientIdDraft('');
+                            onResetCustomClientId();
+                            setShowClientIdEditor(false);
+                          }}
+                          className="min-h-[40px] rounded-xl bg-white/[0.1] hover:bg-white/[0.16] text-[12px] font-semibold text-white active:scale-95 transition-[transform,background-color] duration-150 ease-out"
+                        >
+                          Use Default
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-[#8E96A4] leading-snug">
+                        Tip: You can also paste &amp; sync your Client ID from Spotty Companion on your phone.
+                      </p>
+                    </div>
+                  )}
+                </div>
+
                 {/* Connect / Disconnect Spotify directly from watch */}
                 <button
                   type="button"
                   disabled={isConnecting}
                   onClick={isLiveMode ? onDisconnectSpotify : onConnectSpotify}
-                  className={`w-full min-h-[54px] rounded-2xl text-[15px] font-semibold transition-colors active:scale-95 ${
+                  className={`w-full min-h-[54px] rounded-2xl text-[15px] font-semibold transition-[transform,background-color] duration-150 ease-out active:scale-95 ${
                     isLiveMode
                       ? 'bg-white/[0.09] text-[#E5E9F0] hover:bg-white/[0.15]'
                       : 'bg-[#1DB954] text-black hover:bg-[#1ED760]'

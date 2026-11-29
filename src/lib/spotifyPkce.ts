@@ -9,13 +9,38 @@ import type {
   TrackItem,
 } from '../types';
 
+const SPOTIFY_FETCH_TIMEOUT_MS = 12_000;
+const SPOTIFY_BT_FALLBACK_TIMEOUT_MS = 4_000;
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = SPOTIFY_FETCH_TIMEOUT_MS
+): Promise<Response> {
+  if (typeof AbortController === 'undefined') {
+    return fetch(url, init);
+  }
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 async function smartSpotifyFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const btReady = canProxySpotifyOverBluetooth();
   const watchOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-  if (watchOffline && canProxySpotifyOverBluetooth()) {
+  if (watchOffline && btReady) {
     return btProxySpotifyFetch(url, init);
   }
   try {
-    return await fetch(url, init);
+    return await fetchWithTimeout(
+      url,
+      init,
+      btReady ? SPOTIFY_BT_FALLBACK_TIMEOUT_MS : SPOTIFY_FETCH_TIMEOUT_MS
+    );
   } catch (err) {
     if (canProxySpotifyOverBluetooth()) {
       return btProxySpotifyFetch(url, init);
@@ -43,6 +68,7 @@ const SPOTIFY_SCOPES = [
 
 const STORAGE_KEY_TOKENS = 'pulse466_native_pkce_v1';
 const STORAGE_KEY_PENDING = 'pulse466_native_pkce_pending_v1';
+const STORAGE_KEY_CUSTOM_CLIENT_ID = 'pulse466_custom_spotify_client_id_v1';
 
 export interface NativePkceTokens {
   accessToken: string;
@@ -65,9 +91,46 @@ export function isNativeAndroidApp(): boolean {
   }
 }
 
-export function getNativeClientId(): string {
+export function sanitizeSpotifyClientId(raw: string): string {
+  const cleaned = raw.trim().replace(/^["']|["']$/g, '').replace(/\s+/g, '');
+  if (!cleaned) return '';
+  // Spotify Client IDs are 32-char hex strings; allow 16–64 alphanumeric/hyphen chars for forward safety
+  if (!/^[a-zA-Z0-9_-]{16,64}$/.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+export function getDefaultNativeClientId(): string {
   const id = (import.meta.env.VITE_SPOTIFY_CLIENT_ID as string | undefined) || '';
   return id.trim().replace(/^["']|["']$/g, '').trim();
+}
+
+export function getCustomNativeClientId(): string {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY_CUSTOM_CLIENT_ID) || '';
+    return sanitizeSpotifyClientId(raw);
+  } catch {
+    return '';
+  }
+}
+
+export function setCustomNativeClientId(rawId: string | null): string {
+  const cleaned = rawId ? sanitizeSpotifyClientId(rawId) : '';
+  try {
+    if (cleaned) {
+      window.localStorage.setItem(STORAGE_KEY_CUSTOM_CLIENT_ID, cleaned);
+    } else {
+      window.localStorage.removeItem(STORAGE_KEY_CUSTOM_CLIENT_ID);
+    }
+  } catch {
+    // Ignore storage error
+  }
+  return cleaned;
+}
+
+export function getNativeClientId(): string {
+  return getCustomNativeClientId() || getDefaultNativeClientId();
 }
 
 function randomBytes(length: number): Uint8Array {
@@ -199,7 +262,11 @@ export function loadNativeTokens(): NativePkceTokens | null {
   }
 }
 
+let inFlightTokenRefresh: Promise<NativePkceTokens> | null = null;
+let latestNativeTokens: NativePkceTokens | null = null;
+
 export function saveNativeTokens(tokens: NativePkceTokens | null): void {
+  latestNativeTokens = tokens;
   if (!isNativeAndroidApp()) return;
   try {
     if (!tokens) {
@@ -216,7 +283,7 @@ export function saveNativeTokens(tokens: NativePkceTokens | null): void {
 export async function startNativePkceLogin(): Promise<void> {
   const clientId = getNativeClientId();
   if (!clientId) {
-    throw new Error('Missing VITE_SPOTIFY_CLIENT_ID in APK build secrets.');
+    throw new Error('Add your Spotify Client ID in Output & Modes or Spotty Companion first.');
   }
 
   const verifier = base64UrlEncode(randomBytes(48));
@@ -342,39 +409,76 @@ export async function handleNativePkceCallbackUrl(url: string): Promise<NativePk
   return tokens;
 }
 
-async function ensureFreshNativeTokens(tokens: NativePkceTokens): Promise<NativePkceTokens> {
-  if (Date.now() < tokens.expiresAt) return tokens;
-
-  const clientId = getNativeClientId();
-  const res = await smartSpotifyFetch(SPOTIFY_TOKEN_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      client_id: clientId,
-      grant_type: 'refresh_token',
-      refresh_token: tokens.refreshToken,
-    }).toString(),
-  });
-
-  if (!res.ok) {
-    saveNativeTokens(null);
-    throw new Error('AUTH_EXPIRED');
+async function ensureFreshNativeTokens(
+  tokens: NativePkceTokens,
+  forceRefresh = false
+): Promise<NativePkceTokens> {
+  // Reuse already-rotated tokens if a concurrent request finished refreshing first
+  if (
+    !forceRefresh &&
+    latestNativeTokens &&
+    Date.now() < latestNativeTokens.expiresAt &&
+    latestNativeTokens.accessToken
+  ) {
+    return latestNativeTokens;
   }
 
-  const data = (await res.json()) as {
-    access_token: string;
-    refresh_token?: string;
-    expires_in: number;
-  };
+  if (!forceRefresh && Date.now() < tokens.expiresAt) {
+    return tokens;
+  }
 
-  const refreshed: NativePkceTokens = {
-    ...tokens,
-    accessToken: data.access_token,
-    refreshToken: data.refresh_token || tokens.refreshToken,
-    expiresAt: Date.now() + Math.max(60, data.expires_in - 60) * 1000,
-  };
-  saveNativeTokens(refreshed);
-  return refreshed;
+  // Deduplicate concurrent token refreshes into a single in-flight promise (prevents PKCE token rotation races)
+  if (inFlightTokenRefresh) {
+    return inFlightTokenRefresh;
+  }
+
+  const refreshTask = (async (): Promise<NativePkceTokens> => {
+    const activeRefreshToken = latestNativeTokens?.refreshToken || tokens.refreshToken;
+    if (!activeRefreshToken) {
+      saveNativeTokens(null);
+      throw new Error('AUTH_EXPIRED');
+    }
+
+    const clientId = getNativeClientId();
+    const res = await smartSpotifyFetch(SPOTIFY_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: clientId,
+        grant_type: 'refresh_token',
+        refresh_token: activeRefreshToken,
+      }).toString(),
+    });
+
+    if (!res.ok) {
+      // Only wipe tokens on definitive auth rejection (400/401); preserve session on transient 5xx/gateway blips
+      if (res.status === 400 || res.status === 401) {
+        saveNativeTokens(null);
+        throw new Error('AUTH_EXPIRED');
+      }
+      throw new Error(`Spotify token refresh temporarily failed (HTTP ${res.status})`);
+    }
+
+    const data = (await res.json()) as {
+      access_token: string;
+      refresh_token?: string;
+      expires_in: number;
+    };
+
+    const refreshed: NativePkceTokens = {
+      ...(latestNativeTokens || tokens),
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || activeRefreshToken,
+      expiresAt: Date.now() + Math.max(60, data.expires_in - 60) * 1000,
+    };
+    saveNativeTokens(refreshed);
+    return refreshed;
+  })().finally(() => {
+    inFlightTokenRefresh = null;
+  });
+
+  inFlightTokenRefresh = refreshTask;
+  return refreshTask;
 }
 
 export async function nativeSpotifyRequest(
@@ -382,16 +486,27 @@ export async function nativeSpotifyRequest(
   endpointPath: string,
   options: RequestInit = {}
 ): Promise<{ response: Response; tokens: NativePkceTokens }> {
-  const activeTokens = await ensureFreshNativeTokens(tokens);
-  const headers = new Headers(options.headers);
-  headers.set('Authorization', `Bearer ${activeTokens.accessToken}`);
-  if (options.body && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
+  let activeTokens = await ensureFreshNativeTokens(tokens);
+  const execute = (tokenValue: string) => {
+    const headers = new Headers(options.headers);
+    headers.set('Authorization', `Bearer ${tokenValue}`);
+    if (options.body && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    return smartSpotifyFetch(`${SPOTIFY_API_BASE}${endpointPath}`, {
+      ...options,
+      headers,
+    });
+  };
+
+  let response = await execute(activeTokens.accessToken);
+
+  // Auto-retry once with a forced refresh if Spotify returned 401 (e.g. watch clock drift or early revocation)
+  if (response.status === 401) {
+    activeTokens = await ensureFreshNativeTokens(activeTokens, true);
+    response = await execute(activeTokens.accessToken);
   }
-  const response = await smartSpotifyFetch(`${SPOTIFY_API_BASE}${endpointPath}`, {
-    ...options,
-    headers,
-  });
+
   return { response, tokens: activeTokens };
 }
 
@@ -450,20 +565,6 @@ export async function nativeFetchState(
     const cached = LIKED_TRACK_CACHE.get(item.id);
     if (cached && Date.now() - cached.at < LIKED_CACHE_TTL_MS) {
       isLiked = cached.liked;
-    } else {
-      try {
-        const { response: likedRes } = await nativeSpotifyRequest(
-          nextTokens,
-          `/me/tracks/contains?ids=${encodeURIComponent(item.id)}`
-        );
-        if (likedRes.ok) {
-          const arr = (await likedRes.json()) as boolean[];
-          isLiked = Boolean(arr[0]);
-          setCachedTrackLiked(item.id, isLiked);
-        }
-      } catch {
-        // Non-fatal
-      }
     }
   }
 
@@ -549,7 +650,7 @@ export async function nativeFetchQueue(
   };
   return {
     tokens: nextTokens,
-    queue: (data.queue || []).slice(0, 12).map((item) => ({
+    queue: (data.queue || []).slice(0, 50).map((item) => ({
       id: item.id,
       uri: item.uri,
       title: item.name,
@@ -566,9 +667,10 @@ export async function nativeFetchQueue(
 
 export async function nativeFetchLiked(
   tokens: NativePkceTokens,
-  offset: number
+  offset: number,
+  requestedLimit = 15
 ): Promise<{ tracks: TrackItem[]; total: number; nextOffset: number | null; tokens: NativePkceTokens }> {
-  const limit = 25;
+  const limit = Math.max(1, Math.min(50, Math.round(requestedLimit)));
   const { response, tokens: nextTokens } = await nativeSpotifyRequest(
     tokens,
     `/me/tracks?limit=${limit}&offset=${offset}`
@@ -590,10 +692,11 @@ export async function nativeFetchLiked(
       } | null;
     }>;
   };
-  const tracks = (data.items || [])
-    .map((entry) => entry.track)
-    .filter((item): item is NonNullable<typeof item> => Boolean(item && item.id && item.uri))
-    .map((item) => ({
+  const tracks: TrackItem[] = [];
+  (data.items || []).forEach((entry, rawIdx) => {
+    const item = entry?.track;
+    if (!item || !item.id || !item.uri) return;
+    tracks.push({
       id: item.id,
       uri: item.uri,
       title: item.name,
@@ -604,7 +707,9 @@ export async function nativeFetchLiked(
         item.album?.images?.[item.album.images.length - 1]?.url ||
         item.album?.images?.[0]?.url ||
         '',
-    }));
+      listOffset: offset + rawIdx,
+    });
+  });
   return {
     tokens: nextTokens,
     tracks,
@@ -669,7 +774,7 @@ export async function nativeSearchTracks(
 export async function nativeFetchPlaylists(
   tokens: NativePkceTokens
 ): Promise<{ playlists: PlaylistSummary[]; tokens: NativePkceTokens; needsReconnect?: boolean }> {
-  const { response, tokens: nextTokens } = await nativeSpotifyRequest(tokens, '/me/playlists?limit=20');
+  const { response, tokens: nextTokens } = await nativeSpotifyRequest(tokens, '/me/playlists?limit=50');
   if (response.status === 401) {
     throw new Error('AUTH_EXPIRED');
   }
@@ -708,9 +813,10 @@ export async function nativeFetchPlaylists(
 export async function nativeFetchPlaylistTracks(
   tokens: NativePkceTokens,
   playlistId: string,
-  offset: number
+  offset: number,
+  requestedLimit = 15
 ): Promise<{ tracks: TrackItem[]; total: number; nextOffset: number | null; tokens: NativePkceTokens }> {
-  const limit = 25;
+  const limit = Math.max(1, Math.min(50, Math.round(requestedLimit)));
   // Spotify 2026 Web API uses /playlists/{id}/items (fall back to /tracks if needed)
   let result = await nativeSpotifyRequest(
     tokens,
@@ -743,10 +849,11 @@ export async function nativeFetchPlaylistTracks(
     next?: string | null;
     items?: Array<{ item?: RawTrack | null; track?: RawTrack | null } | null>;
   };
-  const tracks = (data.items || [])
-    .map((entry) => entry?.item || entry?.track || null)
-    .filter((item): item is RawTrack => Boolean(item && item.id && item.uri && item.uri.startsWith('spotify:track:')))
-    .map((item) => ({
+  const tracks: TrackItem[] = [];
+  (data.items || []).forEach((entry, rawIdx) => {
+    const item = entry?.item || entry?.track || null;
+    if (!item || !item.id || !item.uri || !item.uri.startsWith('spotify:track:')) return;
+    tracks.push({
       id: item.id,
       uri: item.uri,
       title: item.name,
@@ -757,7 +864,9 @@ export async function nativeFetchPlaylistTracks(
         item.album?.images?.[item.album.images.length - 1]?.url ||
         item.album?.images?.[0]?.url ||
         '',
-    }));
+      listOffset: offset + rawIdx,
+    });
+  });
   return {
     tokens: nextTokens,
     tracks,

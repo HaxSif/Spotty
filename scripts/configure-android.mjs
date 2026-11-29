@@ -131,6 +131,7 @@ if (fs.existsSync(stylesPath)) {
         <item name="android:windowBackground">#000000</item>
         <item name="android:statusBarColor">#000000</item>
         <item name="android:navigationBarColor">#000000</item>
+        <item name="android:defaultFocusHighlightEnabled">false</item>
     </style>
 
     <style name="AppTheme.NoActionBar" parent="AppTheme">
@@ -156,7 +157,11 @@ if (fs.existsSync(javaPkgDir) && fs.existsSync(pluginSource)) {
   fs.copyFileSync(pluginSource, path.join(javaPkgDir, 'PulseBluetoothPlugin.java'));
   const mainActivityJava = `package com.pulse466.spotify;
 
+import android.os.Build;
 import android.os.Bundle;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
@@ -164,6 +169,38 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(PulseBluetoothPlugin.class);
         super.onCreate(savedInstanceState);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && this.bridge != null && this.bridge.getWebView() != null) {
+            this.bridge.getWebView().setDefaultFocusHighlightEnabled(false);
+        }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        int keyCode = event.getKeyCode();
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                PulseBluetoothPlugin.dispatchHardwareVolumeDelta(keyCode == KeyEvent.KEYCODE_VOLUME_UP ? 5 : -5);
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (event.getAction() == MotionEvent.ACTION_SCROLL
+                && (event.getSource() & InputDevice.SOURCE_ROTARY_ENCODER) == InputDevice.SOURCE_ROTARY_ENCODER
+                && PulseBluetoothPlugin.isRotaryVolumeActive()) {
+            float scroll = event.getAxisValue(MotionEvent.AXIS_SCROLL);
+            if (scroll == 0f) {
+                scroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+            }
+            if (scroll != 0f) {
+                PulseBluetoothPlugin.dispatchHardwareVolumeDelta(scroll > 0f ? 5 : -5);
+                return true;
+            }
+        }
+        return super.dispatchGenericMotionEvent(event);
     }
 }
 `;

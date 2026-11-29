@@ -1,5 +1,6 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import type {
+  BluetoothCompanionConfig,
   BluetoothDeviceItem,
   BluetoothPlaybackSnapshot,
   BluetoothStatus,
@@ -31,6 +32,7 @@ export interface PulseBluetoothPlugin {
   setAodMode(options: { enabled: boolean; brightness?: number }): Promise<{ ok: boolean; enabled: boolean }>;
   getBatteryStatus(): Promise<DeviceBatteryStatus>;
   vibrate(options: { durationMs?: number }): Promise<{ ok: boolean }>;
+  setRotaryVolumeActive(options: { active: boolean }): Promise<{ ok: boolean }>;
   addListener(
     eventName: 'btStatus',
     listenerFunc: (status: BluetoothStatus) => void
@@ -40,8 +42,16 @@ export interface PulseBluetoothPlugin {
     listenerFunc: (state: BluetoothPlaybackSnapshot) => void
   ): Promise<PluginListenerHandle>;
   addListener(
+    eventName: 'btConfig',
+    listenerFunc: (config: BluetoothCompanionConfig) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
     eventName: 'batteryStatus',
     listenerFunc: (battery: DeviceBatteryStatus) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'hardwareVolume',
+    listenerFunc: (event: { delta: number }) => void
   ): Promise<PluginListenerHandle>;
 }
 
@@ -119,6 +129,8 @@ export async function btDisconnect(): Promise<BluetoothStatus> {
   if (!isBluetoothPluginAvailable()) return DEFAULT_STATUS;
   const status = await PulseBluetoothNative.disconnect();
   setBluetoothBridgeFlags(false, false);
+  clearPendingNormalImageQueue();
+  clearBtImageCache();
   return status;
 }
 
@@ -137,6 +149,27 @@ export async function btSendCommand(options: {
   }
 }
 
+const BT_HTTP_TIMEOUT_MS = 12_000;
+const BT_IMAGE_TIMEOUT_MS = 10_000;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(`${label} timed out`));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 export async function btProxySpotifyFetch(
   url: string,
   init: RequestInit = {}
@@ -150,12 +183,16 @@ export async function btProxySpotifyFetch(
     });
   }
   const body = typeof init.body === 'string' ? init.body : null;
-  const res = await PulseBluetoothNative.proxyHttp({
-    url,
-    method,
-    headers: headersRecord,
-    body,
-  });
+  const res = await withTimeout(
+    PulseBluetoothNative.proxyHttp({
+      url,
+      method,
+      headers: headersRecord,
+      body,
+    }),
+    BT_HTTP_TIMEOUT_MS,
+    'Bluetooth HTTP proxy'
+  );
   const status = typeof res.status === 'number' && res.status >= 100 && res.status <= 599 ? res.status : 502;
   const bodyText = status === 204 ? null : (res.body ?? '');
   return new Response(bodyText, {
@@ -166,7 +203,7 @@ export async function btProxySpotifyFetch(
 
 const BT_IMAGE_CACHE = new Map<string, string>();
 const BT_IMAGE_INFLIGHT = new Map<string, Promise<string | null>>();
-const MAX_BT_IMAGE_CACHE = 80;
+const MAX_BT_IMAGE_CACHE = 48;
 const MAX_CONCURRENT_BT_IMAGES = 2;
 
 interface QueuedImageJob {
@@ -185,7 +222,11 @@ function pumpImageQueue(): void {
     const job = imageJobQueue.shift();
     if (!job) break;
     activeImageJobs++;
-    PulseBluetoothNative.proxyImage({ url: job.url, size: job.size })
+    withTimeout(
+      PulseBluetoothNative.proxyImage({ url: job.url, size: job.size }),
+      BT_IMAGE_TIMEOUT_MS,
+      'Bluetooth image proxy'
+    )
       .then((res) => {
         const dataUrl =
           typeof res?.dataUrl === 'string' && res.dataUrl.startsWith('data:image/')
@@ -222,6 +263,10 @@ export function clearPendingNormalImageQueue(): void {
   }
 }
 
+export function clearBtImageCache(): void {
+  BT_IMAGE_CACHE.clear();
+}
+
 export function isAllowedSpotifyImageUrl(url: string): boolean {
   return (
     url.startsWith('https://i.scdn.co/') ||
@@ -237,7 +282,13 @@ export function isAllowedSpotifyImageUrl(url: string): boolean {
 export function getCachedBtImageDataUrl(url: string, size = 160): string | null {
   if (!url) return null;
   const clamped = Math.max(64, Math.min(200, Math.round(size)));
-  return BT_IMAGE_CACHE.get(`${clamped}|${url}`) ?? null;
+  const cacheKey = `${clamped}|${url}`;
+  const cached = BT_IMAGE_CACHE.get(cacheKey);
+  if (!cached) return null;
+  // Refresh recency for true LRU eviction
+  BT_IMAGE_CACHE.delete(cacheKey);
+  BT_IMAGE_CACHE.set(cacheKey, cached);
+  return cached;
 }
 
 export function btProxyImageDataUrl(
@@ -249,7 +300,11 @@ export function btProxyImageDataUrl(
   const clamped = Math.max(64, Math.min(200, Math.round(size)));
   const cacheKey = `${clamped}|${url}`;
   const cached = BT_IMAGE_CACHE.get(cacheKey);
-  if (cached) return Promise.resolve(cached);
+  if (cached) {
+    BT_IMAGE_CACHE.delete(cacheKey);
+    BT_IMAGE_CACHE.set(cacheKey, cached);
+    return Promise.resolve(cached);
+  }
   if (!canProxySpotifyOverBluetooth()) return Promise.resolve(null);
 
   const inflight = BT_IMAGE_INFLIGHT.get(cacheKey);
@@ -286,6 +341,33 @@ export function btAddStateListener(
   return PulseBluetoothNative.addListener('btState', (state) => {
     setBluetoothBridgeFlags(Boolean(state.connected), Boolean(state.hasInternet));
     cb(state);
+  });
+}
+
+export function btAddConfigListener(
+  cb: (config: BluetoothCompanionConfig) => void
+): Promise<PluginListenerHandle> | null {
+  if (!isBluetoothPluginAvailable()) return null;
+  return PulseBluetoothNative.addListener('btConfig', (config) => {
+    cb(config);
+  });
+}
+
+export function btAddHardwareVolumeListener(
+  cb: (delta: number) => void
+): Promise<PluginListenerHandle> | null {
+  if (!isBluetoothPluginAvailable()) return null;
+  return PulseBluetoothNative.addListener('hardwareVolume', (ev) => {
+    if (ev && typeof ev.delta === 'number' && ev.delta !== 0) {
+      cb(ev.delta);
+    }
+  });
+}
+
+export function setDeviceRotaryVolumeActive(active: boolean): void {
+  if (!isBluetoothPluginAvailable()) return;
+  PulseBluetoothNative.setRotaryVolumeActive({ active }).catch(() => {
+    // Ignore if native plugin build does not yet expose setRotaryVolumeActive
   });
 }
 

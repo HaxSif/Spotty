@@ -270,6 +270,7 @@ function android8CompatCssPlugin(): Plugin {
 
 export default defineConfig(() => {
   return {
+    publicDir: false as const,
     plugins: [
       react(),
       tailwindcss(),

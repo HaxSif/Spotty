@@ -16,6 +16,30 @@ interface AlbumArtProps {
   lazy?: boolean;
 }
 
+// Single shared IntersectionObserver for all lazy list thumbnails (avoids creating 30+ observers per list)
+const lazyIntersectCallbacks = new WeakMap<Element, () => void>();
+let sharedLazyObserver: IntersectionObserver | null = null;
+
+function getSharedLazyObserver(): IntersectionObserver | null {
+  if (typeof IntersectionObserver === 'undefined') return null;
+  if (!sharedLazyObserver) {
+    sharedLazyObserver = new IntersectionObserver(
+      (entries, observer) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            const cb = lazyIntersectCallbacks.get(entry.target);
+            lazyIntersectCallbacks.delete(entry.target);
+            observer.unobserve(entry.target);
+            if (cb) cb();
+          }
+        }
+      },
+      { rootMargin: '90px 0px', threshold: 0.01 }
+    );
+  }
+  return sharedLazyObserver;
+}
+
 export const AlbumArt = memo(function AlbumArt({
   src,
   alt,
@@ -25,6 +49,7 @@ export const AlbumArt = memo(function AlbumArt({
   lazy = false,
 }: AlbumArtProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
   const [inView, setInView] = useState<boolean>(() => !lazy || typeof IntersectionObserver === 'undefined');
   const [resolvedSrc, setResolvedSrc] = useState<string>(() => {
     if (!src) return '';
@@ -35,29 +60,23 @@ export const AlbumArt = memo(function AlbumArt({
     return watchOffline ? '' : src;
   });
   const [failed, setFailed] = useState(false);
+  const [loaded, setLoaded] = useState<boolean>(() => Boolean(resolvedSrc && resolvedSrc.startsWith('data:')));
 
-  // Lazy-observe list thumbnails so off-screen rows don't flood Bluetooth RFCOMM
+  // Lazy-observe list thumbnails via one shared observer so off-screen rows don't flood Bluetooth RFCOMM
   useEffect(() => {
     if (!lazy || inView) return;
     const node = containerRef.current;
-    if (!node || typeof IntersectionObserver === 'undefined') {
+    const observer = getSharedLazyObserver();
+    if (!node || !observer) {
       setInView(true);
       return;
     }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            setInView(true);
-            observer.disconnect();
-            break;
-          }
-        }
-      },
-      { rootMargin: '90px 0px', threshold: 0.01 }
-    );
+    lazyIntersectCallbacks.set(node, () => setInView(true));
     observer.observe(node);
-    return () => observer.disconnect();
+    return () => {
+      lazyIntersectCallbacks.delete(node);
+      observer.unobserve(node);
+    };
   }, [inView, lazy]);
 
   useEffect(() => {
@@ -66,12 +85,14 @@ export const AlbumArt = memo(function AlbumArt({
 
     if (!src) {
       setResolvedSrc('');
+      setLoaded(false);
       return;
     }
 
     // Already an inline base64 image pushed over Bluetooth or local asset
     if (src.startsWith('data:') || !src.startsWith('https://')) {
       setResolvedSrc(src);
+      setLoaded(true);
       return;
     }
 
@@ -79,12 +100,14 @@ export const AlbumArt = memo(function AlbumArt({
     const cached = getCachedBtImageDataUrl(src, btSize);
     if (cached) {
       setResolvedSrc(cached);
+      setLoaded(true);
       return;
     }
 
     // Wait until row scrolls near the watch viewport before hitting network / Bluetooth
     if (!inView) {
       setResolvedSrc('');
+      setLoaded(false);
       return;
     }
 
@@ -92,6 +115,7 @@ export const AlbumArt = memo(function AlbumArt({
     const watchOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
     if (watchOffline && canProxySpotifyOverBluetooth() && isAllowedSpotifyImageUrl(src)) {
       setResolvedSrc('');
+      setLoaded(false);
       void btProxyImageDataUrl(src, btSize, priority).then((dataUrl) => {
         if (cancelled) return;
         if (dataUrl) {
@@ -106,11 +130,20 @@ export const AlbumArt = memo(function AlbumArt({
       };
     }
 
+    setLoaded(false);
     setResolvedSrc(src);
     return () => {
       cancelled = true;
     };
   }, [btSize, inView, priority, src]);
+
+  // Immediately reveal browser-cached images that completed before onLoad attached
+  useEffect(() => {
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      setLoaded(true);
+    }
+  }, [resolvedSrc]);
 
   const handleImgError = () => {
     // Fallback to Bluetooth Companion image proxy if direct watch network load failed
@@ -147,13 +180,19 @@ export const AlbumArt = memo(function AlbumArt({
   }
 
   return (
-    <img
-      src={resolvedSrc}
-      alt={alt}
-      decoding="async"
-      referrerPolicy="no-referrer"
-      onError={handleImgError}
-      className={`object-cover ${className}`}
-    />
+    <div className={`relative bg-[#12151A] overflow-hidden ${className}`}>
+      <img
+        ref={imgRef}
+        src={resolvedSrc}
+        alt={alt}
+        decoding="async"
+        referrerPolicy="no-referrer"
+        onLoad={() => setLoaded(true)}
+        onError={handleImgError}
+        className={`w-full h-full object-cover transition-opacity duration-200 ease-out ${
+          loaded ? 'opacity-100' : 'opacity-0'
+        }`}
+      />
+    </div>
   );
 });

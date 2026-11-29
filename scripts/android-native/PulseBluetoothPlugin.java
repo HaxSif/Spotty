@@ -53,6 +53,11 @@ public class PulseBluetoothPlugin extends Plugin {
     private static final String KEY_LAST_NAME = "last_device_name";
     private static final String KEY_AUTO_CONNECT = "auto_connect";
 
+    private static final long[] RECONNECT_BACKOFF_SECONDS = {4L, 8L, 16L, 30L};
+    private static final int MAX_BACKGROUND_RETRIES = 12;
+
+    private static volatile PulseBluetoothPlugin activeInstance = null;
+
     private final ExecutorService ioExecutor = Executors.newCachedThreadPool();
     private final ScheduledExecutorService heartbeatExecutor = Executors.newSingleThreadScheduledExecutor();
     private final Object writeLock = new Object();
@@ -60,11 +65,15 @@ public class PulseBluetoothPlugin extends Plugin {
     private final AtomicInteger proxyCounter = new AtomicInteger(1);
 
     private volatile ScheduledFuture<?> heartbeatTask = null;
+    private volatile ScheduledFuture<?> reconnectTask = null;
     private volatile BluetoothSocket activeSocket = null;
     private volatile OutputStream activeOutput = null;
     private volatile boolean isConnected = false;
     private volatile boolean isConnecting = false;
     private volatile boolean manualDisconnect = false;
+    private volatile boolean appInForeground = true;
+    private volatile boolean rotaryVolumeActive = true;
+    private volatile int reconnectAttempt = 0;
     private volatile String connectedName = null;
     private volatile String connectedAddress = null;
     private volatile String lastError = null;
@@ -74,11 +83,29 @@ public class PulseBluetoothPlugin extends Plugin {
     private volatile int lastBatteryLevel = -1;
     private volatile boolean lastBatteryCharging = false;
     private BroadcastReceiver batteryReceiver = null;
+    private BroadcastReceiver btAdapterReceiver = null;
+
+    public static boolean isRotaryVolumeActive() {
+        PulseBluetoothPlugin inst = activeInstance;
+        return inst != null && inst.rotaryVolumeActive;
+    }
+
+    public static boolean dispatchHardwareVolumeDelta(int delta) {
+        PulseBluetoothPlugin inst = activeInstance;
+        if (inst == null || delta == 0) return false;
+        JSObject obj = new JSObject();
+        obj.put("delta", delta);
+        inst.notifyListeners("hardwareVolume", obj, true);
+        return true;
+    }
 
     @Override
     public void load() {
         super.load();
+        activeInstance = this;
+        appInForeground = true;
         registerBatteryReceiver();
+        registerBtAdapterReceiver();
         SharedPreferences prefs = getPrefs();
         boolean autoConnect = prefs.getBoolean(KEY_AUTO_CONNECT, false);
         String savedAddress = prefs.getString(KEY_LAST_ADDRESS, null);
@@ -88,16 +115,40 @@ public class PulseBluetoothPlugin extends Plugin {
     }
 
     @Override
+    protected void handleOnPause() {
+        appInForeground = false;
+        super.handleOnPause();
+    }
+
+    @Override
     protected void handleOnResume() {
         super.handleOnResume();
+        appInForeground = true;
         if (aodEnabled) {
             applyAodWindowState(true, aodBrightness);
+        }
+        // Instantly retry Bluetooth bridge on watch wake if link dropped while sleeping or out of range
+        if (!isConnected && !isConnecting && !manualDisconnect) {
+            SharedPreferences prefs = getPrefs();
+            boolean autoConnect = prefs.getBoolean(KEY_AUTO_CONNECT, false);
+            String savedAddress = prefs.getString(KEY_LAST_ADDRESS, null);
+            if (autoConnect && savedAddress != null && !savedAddress.isEmpty()) {
+                reconnectAttempt = 0;
+                cancelReconnect();
+                connectInternal(savedAddress, null, true);
+            }
         }
     }
 
     @Override
     protected void handleOnDestroy() {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
+        appInForeground = false;
         unregisterBatteryReceiver();
+        unregisterBtAdapterReceiver();
+        cancelReconnect();
         stopHeartbeat();
         aodEnabled = false;
         applyAodWindowState(false, WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE);
@@ -107,6 +158,84 @@ public class PulseBluetoothPlugin extends Plugin {
         heartbeatExecutor.shutdownNow();
         ioExecutor.shutdownNow();
         super.handleOnDestroy();
+    }
+
+    private void registerBtAdapterReceiver() {
+        if (btAdapterReceiver != null) return;
+        final Context ctx = getContext();
+        if (ctx == null) return;
+        btAdapterReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null) return;
+                if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) {
+                    int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
+                    if (state == BluetoothAdapter.STATE_ON && !isConnected && !isConnecting && !manualDisconnect) {
+                        SharedPreferences prefs = getPrefs();
+                        String savedAddress = prefs.getString(KEY_LAST_ADDRESS, null);
+                        if (prefs.getBoolean(KEY_AUTO_CONNECT, false) && savedAddress != null && !savedAddress.isEmpty()) {
+                            reconnectAttempt = 0;
+                            scheduleReconnect(savedAddress, connectGeneration, 2L);
+                        }
+                    } else if (state == BluetoothAdapter.STATE_OFF) {
+                        cancelReconnect();
+                        emitStatus();
+                    }
+                }
+            }
+        };
+        try {
+            ctx.registerReceiver(btAdapterReceiver, new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
+        } catch (Exception ex) {
+            Log.w(TAG, "Unable to register Bluetooth adapter receiver", ex);
+        }
+    }
+
+    private void unregisterBtAdapterReceiver() {
+        if (btAdapterReceiver == null) return;
+        try {
+            Context ctx = getContext();
+            if (ctx != null) {
+                ctx.unregisterReceiver(btAdapterReceiver);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            btAdapterReceiver = null;
+        }
+    }
+
+    private void cancelReconnect() {
+        ScheduledFuture<?> task = reconnectTask;
+        reconnectTask = null;
+        if (task != null) {
+            task.cancel(false);
+        }
+    }
+
+    private void scheduleReconnect(final String address, final int expectedGen, final Long delayOverrideSec) {
+        if (manualDisconnect || !getPrefs().getBoolean(KEY_AUTO_CONNECT, false)) {
+            return;
+        }
+        if (address == null || address.isEmpty()) return;
+        if (!appInForeground && reconnectAttempt >= 2) {
+            // Pause retries while watch is sleeping; handleOnResume() will reconnect immediately on wake
+            return;
+        }
+        if (reconnectAttempt >= MAX_BACKGROUND_RETRIES) {
+            return;
+        }
+        cancelReconnect();
+        int idx = Math.min(reconnectAttempt, RECONNECT_BACKOFF_SECONDS.length - 1);
+        long delaySec = delayOverrideSec != null ? delayOverrideSec : RECONNECT_BACKOFF_SECONDS[idx];
+        reconnectAttempt++;
+        try {
+            reconnectTask = heartbeatExecutor.schedule(() -> {
+                if (!manualDisconnect && !isConnected && !isConnecting && expectedGen == connectGeneration) {
+                    connectInternal(address, null, true);
+                }
+            }, delaySec, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+        }
     }
 
     private JSObject buildBatteryObject(Intent intent) {
@@ -254,6 +383,14 @@ public class PulseBluetoothPlugin extends Plugin {
         call.resolve(res);
     }
 
+    @PluginMethod
+    public void setRotaryVolumeActive(PluginCall call) {
+        rotaryVolumeActive = Boolean.TRUE.equals(call.getBoolean("active", true));
+        JSObject res = new JSObject();
+        res.put("ok", true);
+        call.resolve(res);
+    }
+
     private void startHeartbeat(final int expectedGen) {
         stopHeartbeat();
         heartbeatTask = heartbeatExecutor.scheduleWithFixedDelay(() -> {
@@ -367,6 +504,8 @@ public class PulseBluetoothPlugin extends Plugin {
     public void disconnect(PluginCall call) {
         manualDisconnect = true;
         connectGeneration++;
+        reconnectAttempt = 0;
+        cancelReconnect();
         getPrefs().edit().putBoolean(KEY_AUTO_CONNECT, false).apply();
         closeSocketQuietly();
         isConnected = false;
@@ -512,6 +651,10 @@ public class PulseBluetoothPlugin extends Plugin {
 
     private void connectInternal(final String address, final PluginCall call, final boolean silentAuto) {
         final int myGen = ++connectGeneration;
+        cancelReconnect();
+        if (!silentAuto) {
+            reconnectAttempt = 0;
+        }
         ioExecutor.execute(() -> {
             BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
             if (adapter == null) {
@@ -570,7 +713,7 @@ public class PulseBluetoothPlugin extends Plugin {
                 } catch (SecurityException ignored) {
                 }
 
-                // Try secure RFCOMM first, then insecure RFCOMM (best Android 8.0 <-> Galaxy S25 compatibility)
+                // Try secure RFCOMM first, then insecure RFCOMM (best Android 8.0 <-> Android phone compatibility)
                 try {
                     socket = device.createRfcommSocketToServiceRecord(SERVICE_UUID);
                     socket.connect();
@@ -592,6 +735,7 @@ public class PulseBluetoothPlugin extends Plugin {
                 activeOutput = socket.getOutputStream();
                 isConnected = true;
                 isConnecting = false;
+                reconnectAttempt = 0;
                 connectedName = devName;
                 connectedAddress = address;
                 lastError = null;
@@ -630,6 +774,9 @@ public class PulseBluetoothPlugin extends Plugin {
                 if (call != null) {
                     call.reject(lastError != null ? lastError : "Bluetooth connection failed");
                 }
+                if (silentAuto && myGen == connectGeneration) {
+                    scheduleReconnect(address, myGen, null);
+                }
             }
         });
     }
@@ -653,18 +800,9 @@ public class PulseBluetoothPlugin extends Plugin {
                 failAllPendingProxies("Bluetooth connection lost");
                 emitStatus();
 
-                // Gentle background auto-reconnect if user did not manually disconnect
+                // Bounded exponential-backoff auto-reconnect (4s -> 8s -> 16s -> 30s) unless manually disconnected
                 if (!manualDisconnect && getPrefs().getBoolean(KEY_AUTO_CONNECT, false)) {
-                    ioExecutor.execute(() -> {
-                        try {
-                            Thread.sleep(4500);
-                        } catch (InterruptedException ignored) {
-                            return;
-                        }
-                        if (!manualDisconnect && !isConnected && myGen == connectGeneration) {
-                            connectInternal(address, null, true);
-                        }
-                    });
+                    scheduleReconnect(address, myGen, null);
                 }
             }
         }
@@ -677,6 +815,9 @@ public class PulseBluetoothPlugin extends Plugin {
             if ("state".equals(type)) {
                 JSObject stateObj = JSObject.fromJSONObject(msg);
                 notifyListeners("btState", stateObj, true);
+            } else if ("config".equals(type)) {
+                JSObject cfgObj = JSObject.fromJSONObject(msg);
+                notifyListeners("btConfig", cfgObj, true);
             } else if ("http_response".equals(type)) {
                 String id = msg.optString("id", "");
                 CompletableFuture<JSObject> future = pendingProxyCalls.remove(id);
