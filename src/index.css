@@ -182,43 +182,43 @@
 }
 
 .watch-screen-enter {
-  animation: watch-screen-enter 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: watch-screen-enter 180ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .watch-drill-enter {
-  animation: watch-drill-enter 170ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: watch-drill-enter 170ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .watch-drill-back {
-  animation: watch-drill-back 170ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: watch-drill-back 170ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .watch-keyboard-enter {
-  animation: watch-keyboard-enter 165ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: watch-keyboard-enter 165ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .watch-aod-enter {
-  animation: watch-aod-enter 250ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: watch-aod-enter 250ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .watch-hud-enter {
-  animation: watch-hud-enter 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: watch-hud-enter 150ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .watch-track-next {
-  animation: watch-track-next 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: watch-track-next 210ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .watch-track-prev {
-  animation: watch-track-prev 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: watch-track-prev 210ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .watch-track-fade {
-  animation: watch-track-fade 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: watch-track-fade 190ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .watch-icon-pop {
-  animation: watch-icon-pop 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: watch-icon-pop 150ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 button,
