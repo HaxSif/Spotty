@@ -16,6 +16,30 @@ interface AlbumArtProps {
   lazy?: boolean;
 }
 
+// Single shared IntersectionObserver for all lazy list thumbnails (avoids creating 30+ observers per list)
+const lazyIntersectCallbacks = new WeakMap<Element, () => void>();
+let sharedLazyObserver: IntersectionObserver | null = null;
+
+function getSharedLazyObserver(): IntersectionObserver | null {
+  if (typeof IntersectionObserver === 'undefined') return null;
+  if (!sharedLazyObserver) {
+    sharedLazyObserver = new IntersectionObserver(
+      (entries, observer) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            const cb = lazyIntersectCallbacks.get(entry.target);
+            lazyIntersectCallbacks.delete(entry.target);
+            observer.unobserve(entry.target);
+            if (cb) cb();
+          }
+        }
+      },
+      { rootMargin: '90px 0px', threshold: 0.01 }
+    );
+  }
+  return sharedLazyObserver;
+}
+
 export const AlbumArt = memo(function AlbumArt({
   src,
   alt,
@@ -36,28 +60,21 @@ export const AlbumArt = memo(function AlbumArt({
   });
   const [failed, setFailed] = useState(false);
 
-  // Lazy-observe list thumbnails so off-screen rows don't flood Bluetooth RFCOMM
+  // Lazy-observe list thumbnails via one shared observer so off-screen rows don't flood Bluetooth RFCOMM
   useEffect(() => {
     if (!lazy || inView) return;
     const node = containerRef.current;
-    if (!node || typeof IntersectionObserver === 'undefined') {
+    const observer = getSharedLazyObserver();
+    if (!node || !observer) {
       setInView(true);
       return;
     }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            setInView(true);
-            observer.disconnect();
-            break;
-          }
-        }
-      },
-      { rootMargin: '90px 0px', threshold: 0.01 }
-    );
+    lazyIntersectCallbacks.set(node, () => setInView(true));
     observer.observe(node);
-    return () => observer.disconnect();
+    return () => {
+      lazyIntersectCallbacks.delete(node);
+      observer.unobserve(node);
+    };
   }, [inView, lazy]);
 
   useEffect(() => {

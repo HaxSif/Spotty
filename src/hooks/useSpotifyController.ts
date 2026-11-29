@@ -35,6 +35,7 @@ import {
   btGetPairedDevices,
   btGetStatus,
   btSendCommand,
+  clearBtImageCache,
   isBluetoothPluginAvailable,
 } from '../lib/pulseBluetooth';
 import type {
@@ -48,6 +49,7 @@ import type {
   PlaylistSummary,
   RepeatMode,
   TrackItem,
+  TrackPlaySource,
 } from '../types';
 
 const INITIAL_PREVIEW_STATE: PlaybackState = {
@@ -68,6 +70,246 @@ interface PreparedAuth {
   state: string;
   mode: 'auto' | 'loopback';
   fetchedAt: number;
+}
+
+const LIST_PAGE_SIZE = 15;
+const MAX_QUEUE_SONGS = 50;
+
+interface TrackPage {
+  offset: number;
+  tracks: TrackItem[];
+}
+
+interface PagingCacheSnapshot {
+  tracks: TrackItem[];
+  startOffset: number;
+  total: number;
+  nextOffset: number | null;
+  fetchedAt: number;
+}
+
+interface ActiveQueueSource {
+  type: 'liked' | 'playlist';
+  playlistId?: string;
+  playlistUri?: string;
+  total: number;
+  tracks: TrackItem[];
+}
+
+/**
+ * Explicitly clears track array references on an evicted page so
+ * the smartwatch WebView GC can reclaim track metadata immediately.
+ */
+function clearTrackPage(page: TrackPage | null): void {
+  if (!page) return;
+  page.tracks.length = 0;
+}
+
+/**
+ * Custom 3-slot bounded paging cache (`previous`, `current`, `next`) for
+ * low-memory smartwatch WebViews.
+ *
+ * - Strictly retains ONLY `previous`, `current`, and `next` pages at any instant.
+ * - Exposes a 2-page visible window (`previous` + `current`, <= 50 tracks) to the UI.
+ * - Explicitly zeroes (`tracks.length = 0`) and nulls every evicted slot on page
+ *   shifts, playlist switches, resets, disconnects, and hook unmount.
+ */
+class BoundedPagingCache {
+  private scopeKey: string | null = null;
+  private previous: TrackPage | null = null;
+  private current: TrackPage | null = null;
+  private next: TrackPage | null = null;
+  private total = 0;
+  private tailApiNextOffset: number | null = null;
+  private cachedNextApiNextOffset: number | null = null;
+  private fetchedAt = 0;
+  private readonly pageSize: number;
+
+  constructor(pageSize = LIST_PAGE_SIZE) {
+    this.pageSize = pageSize;
+  }
+
+  getScopeKey(): string | null {
+    return this.scopeKey;
+  }
+
+  hasData(): boolean {
+    return this.current !== null;
+  }
+
+  getStartOffset(): number {
+    if (this.previous) return this.previous.offset;
+    if (this.current) return this.current.offset;
+    return 0;
+  }
+
+  getTotal(): number {
+    return this.total;
+  }
+
+  setTotal(total: number): void {
+    if (total > 0) this.total = total;
+  }
+
+  getFetchedAt(): number {
+    return this.fetchedAt;
+  }
+
+  getPreviousLoadOffset(): number | null {
+    const start = this.getStartOffset();
+    return start > 0 ? Math.max(0, start - this.pageSize) : null;
+  }
+
+  getNextLoadOffset(): number | null {
+    if (this.next) return this.next.offset;
+    return this.tailApiNextOffset;
+  }
+
+  hasCachedNextPage(): boolean {
+    return this.next !== null;
+  }
+
+  /**
+   * Explicitly evicts and clears all 3 slots (`previous`, `current`, `next`).
+   */
+  clear(): void {
+    clearTrackPage(this.previous);
+    clearTrackPage(this.current);
+    clearTrackPage(this.next);
+    this.previous = null;
+    this.current = null;
+    this.next = null;
+    this.scopeKey = null;
+    this.total = 0;
+    this.tailApiNextOffset = null;
+    this.cachedNextApiNextOffset = null;
+    this.fetchedAt = 0;
+  }
+
+  /**
+   * Resets cache to page 0 for the given scope after explicitly releasing all old pages.
+   */
+  reset(
+    scopeKey: string,
+    tracks: TrackItem[],
+    total: number,
+    apiNextOffset: number | null
+  ): PagingCacheSnapshot {
+    this.clear();
+    this.scopeKey = scopeKey;
+    this.current = { offset: 0, tracks: tracks.slice() };
+    this.total = total;
+    this.tailApiNextOffset = apiNextOffset;
+    this.cachedNextApiNextOffset = null;
+    this.fetchedAt = Date.now();
+    return this.getSnapshot();
+  }
+
+  /**
+   * Promotes cached `next` page into `current` without a network round-trip,
+   * explicitly clearing the evicted `previous` page reference.
+   */
+  stepForwardFromCache(): PagingCacheSnapshot | null {
+    if (!this.next) return null;
+    const evictedPrev = this.previous;
+    this.previous = this.current;
+    this.current = this.next;
+    this.next = null;
+    clearTrackPage(evictedPrev);
+    this.tailApiNextOffset = this.cachedNextApiNextOffset;
+    this.cachedNextApiNextOffset = null;
+    this.fetchedAt = Date.now();
+    return this.getSnapshot();
+  }
+
+  /**
+   * Commits a newly fetched next page into `current`, sliding the old `current`
+   * into `previous` and explicitly clearing any evicted `previous` or stale `next` slot.
+   */
+  commitNextPage(
+    offset: number,
+    tracks: TrackItem[],
+    total: number,
+    apiNextOffset: number | null
+  ): PagingCacheSnapshot {
+    const evictedPrev = this.previous;
+    const staleNext = this.next;
+    this.previous = this.current;
+    this.current = { offset, tracks: tracks.slice() };
+    this.next = null;
+    clearTrackPage(evictedPrev);
+    clearTrackPage(staleNext);
+    this.total = total;
+    this.tailApiNextOffset = apiNextOffset;
+    this.cachedNextApiNextOffset = null;
+    this.fetchedAt = Date.now();
+    return this.getSnapshot();
+  }
+
+  /**
+   * Commits a newly fetched previous page into `previous`, sliding the old `previous`
+   * into `current` and the old `current` into `next`, while explicitly clearing any
+   * evicted `next` page reference.
+   */
+  commitPreviousPage(offset: number, tracks: TrackItem[], total: number): PagingCacheSnapshot {
+    const evictedNext = this.next;
+    if (this.previous) {
+      this.next = this.current;
+      this.cachedNextApiNextOffset = this.tailApiNextOffset;
+      this.current = this.previous;
+      this.previous = { offset, tracks: tracks.slice() };
+      this.tailApiNextOffset = this.next ? this.next.offset : null;
+    } else {
+      this.previous = { offset, tracks: tracks.slice() };
+    }
+    clearTrackPage(evictedNext);
+    this.total = total;
+    this.fetchedAt = Date.now();
+    return this.getSnapshot();
+  }
+
+  getSnapshot(): PagingCacheSnapshot {
+    const visible: TrackItem[] = [];
+    if (this.previous) {
+      for (const track of this.previous.tracks) visible.push(track);
+    }
+    if (this.current) {
+      for (const track of this.current.tracks) visible.push(track);
+    }
+    return {
+      tracks: visible,
+      startOffset: this.getStartOffset(),
+      total: this.total,
+      nextOffset: this.getNextLoadOffset(),
+      fetchedAt: this.fetchedAt,
+    };
+  }
+}
+
+function mergeUpcomingTracks(
+  base: TrackItem[],
+  additions: TrackItem[],
+  excludeUri: string,
+  maxCount: number
+): TrackItem[] {
+  const result: TrackItem[] = [];
+  const seen = new Set<string>();
+  if (excludeUri) seen.add(excludeUri);
+  for (const item of [...base, ...additions]) {
+    if (!item || !item.uri || seen.has(item.uri)) continue;
+    seen.add(item.uri);
+    result.push(item);
+    if (result.length >= maxCount) break;
+  }
+  return result;
+}
+
+function sameTrackRef(a: TrackItem, b: TrackItem): boolean {
+  if (a.uri && b.uri && a.uri === b.uri) return true;
+  if (a.id && b.id && a.id === b.id) return true;
+  const aTitle = a.title.trim().toLowerCase();
+  const bTitle = b.title.trim().toLowerCase();
+  return Boolean(aTitle) && aTitle === bTitle && a.artist.trim().toLowerCase() === b.artist.trim().toLowerCase();
 }
 
 export function useSpotifyController(options?: { aodMode?: boolean }) {
@@ -123,19 +365,24 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
   const [liveState, setLiveState] = useState<PlaybackState | null>(null);
   const [liveDevices, setLiveDevices] = useState<PlaybackDevice[]>([]);
   const [liveQueue, setLiveQueue] = useState<TrackItem[]>([]);
+  const [queueLoading, setQueueLoading] = useState(false);
   const [liveLikedTracks, setLiveLikedTracks] = useState<TrackItem[]>([]);
+  const [liveLikedStartOffset, setLiveLikedStartOffset] = useState(0);
   const [liveLikedTotal, setLiveLikedTotal] = useState(0);
   const [liveLikedNextOffset, setLiveLikedNextOffset] = useState<number | null>(null);
   const [likedLoading, setLikedLoading] = useState(false);
   const [likedLoadingMore, setLikedLoadingMore] = useState(false);
+  const [likedLoadingPrev, setLikedLoadingPrev] = useState(false);
   const [livePlaylists, setLivePlaylists] = useState<PlaylistSummary[]>([]);
   const [playlistsLoading, setPlaylistsLoading] = useState(false);
   const [playlistsNeedsReconnect, setPlaylistsNeedsReconnect] = useState(false);
   const [playlistTracks, setPlaylistTracks] = useState<TrackItem[]>([]);
+  const [playlistStartOffset, setPlaylistStartOffset] = useState(0);
   const [playlistTotal, setPlaylistTotal] = useState(0);
   const [playlistNextOffset, setPlaylistNextOffset] = useState<number | null>(null);
   const [playlistTracksLoading, setPlaylistTracksLoading] = useState(false);
   const [playlistTracksLoadingMore, setPlaylistTracksLoadingMore] = useState(false);
+  const [playlistTracksLoadingPrev, setPlaylistTracksLoadingPrev] = useState(false);
   const [searchResults, setSearchResults] = useState<TrackItem[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -161,9 +408,14 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
   const feedbackTimerRef = useRef<number | null>(null);
   const claimPollRef = useRef<number | null>(null);
   const popupWatchRef = useRef<number | null>(null);
-  const likedNextOffsetRef = useRef<number | null>(null);
-  const playlistNextOffsetRef = useRef<number | null>(null);
+  const liveStateRef = useRef<PlaybackState | null>(null);
+  liveStateRef.current = liveState;
+  const likedCacheRef = useRef<BoundedPagingCache>(new BoundedPagingCache(LIST_PAGE_SIZE));
+  const likedFetchInFlightRef = useRef<boolean>(false);
+  const playlistCacheRef = useRef<BoundedPagingCache>(new BoundedPagingCache(LIST_PAGE_SIZE));
+  const playlistFetchInFlightRef = useRef<boolean>(false);
   const activePlaylistIdRef = useRef<string | null>(null);
+  const activeQueueSourceRef = useRef<ActiveQueueSource | null>(null);
   const volumeLockUntilRef = useRef<number>(0);
   const volumeDebounceRef = useRef<number | null>(null);
 
@@ -172,9 +424,21 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
   const lastQueueFetchAtRef = useRef<number>(0);
   const lastLikedFetchAtRef = useRef<number>(0);
   const lastPlaylistsFetchAtRef = useRef<number>(0);
-  const playlistTracksCacheRef = useRef<
-    Map<string, { tracks: TrackItem[]; total: number; nextOffset: number | null; fetchedAt: number }>
-  >(new Map());
+
+  // Explicitly release all bounded paging cache & queue references on hook unmount
+  useEffect(() => {
+    const likedCache = likedCacheRef.current;
+    const playlistCache = playlistCacheRef.current;
+    return () => {
+      likedCache.clear();
+      playlistCache.clear();
+      if (activeQueueSourceRef.current) {
+        activeQueueSourceRef.current.tracks.length = 0;
+        activeQueueSourceRef.current = null;
+      }
+      btArtworkCacheRef.current = { key: '', url: '' };
+    };
+  }, []);
 
   // App foreground / screen-on awareness (pauses polling & 1s ticker when watch screen is off)
   const isAppActiveRef = useRef<boolean>(
@@ -510,89 +774,255 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
     [authHeaders, isNativeApp, sessionToken]
   );
 
+  const fetchTrackBatchFromSource = useCallback(
+    async (
+      sourceType: 'liked' | 'playlist',
+      offset: number,
+      limit: number,
+      playlistId?: string
+    ): Promise<{ tracks: TrackItem[]; total: number; nextOffset: number | null } | null> => {
+      const clampedLimit = Math.max(1, Math.min(MAX_QUEUE_SONGS, Math.round(limit)));
+      if (isNativeApp) {
+        const tokens = nativeTokensRef.current;
+        if (!tokens) return null;
+        const data =
+          sourceType === 'liked'
+            ? await nativeFetchLiked(tokens, offset, clampedLimit)
+            : await nativeFetchPlaylistTracks(tokens, playlistId || '', offset, clampedLimit);
+        if (data.tokens !== tokens) {
+          nativeTokensRef.current = data.tokens;
+          setNativeTokens(data.tokens);
+        }
+        return { tracks: data.tracks, total: data.total, nextOffset: data.nextOffset };
+      }
+
+      if (!sessionToken) return null;
+      const endpoint =
+        sourceType === 'liked'
+          ? `/api/spotify/liked?limit=${clampedLimit}&offset=${offset}`
+          : `/api/spotify/playlists/${encodeURIComponent(playlistId || '')}/tracks?limit=${clampedLimit}&offset=${offset}`;
+      const res = await fetch(endpoint, { headers: authHeaders() });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        tracks?: TrackItem[];
+        total?: number;
+        nextOffset?: number | null;
+      };
+      return {
+        tracks: data.tracks || [],
+        total: data.total ?? 0,
+        nextOffset: data.nextOffset ?? null,
+      };
+    },
+    [authHeaders, isNativeApp, sessionToken]
+  );
+
+  const expandQueueToMax = useCallback(
+    async (spotifyQueue: TrackItem[]): Promise<TrackItem[]> => {
+      const currentPlayback = liveStateRef.current;
+      const currentTrack = currentPlayback?.track;
+      const source = activeQueueSourceRef.current;
+
+      // Respect Spotify's randomized order when Shuffle is enabled
+      if (!source || currentPlayback?.shuffle || spotifyQueue.length >= MAX_QUEUE_SONGS) {
+        return spotifyQueue.slice(0, MAX_QUEUE_SONGS);
+      }
+
+      let sourceUpcoming: TrackItem[] = [];
+      let curIdx = -1;
+      if (currentTrack) {
+        curIdx = source.tracks.findIndex((t) => sameTrackRef(t, currentTrack));
+      }
+
+      if (curIdx >= 0) {
+        sourceUpcoming = source.tracks.slice(curIdx + 1);
+      } else if (spotifyQueue.length > 0) {
+        const firstQueueIdx = source.tracks.findIndex((t) => sameTrackRef(t, spotifyQueue[0]));
+        if (firstQueueIdx >= 0) {
+          sourceUpcoming = source.tracks.slice(firstQueueIdx);
+        } else {
+          // User switched playback externally to a different album/playlist; stop augmenting
+          activeQueueSourceRef.current = null;
+          return spotifyQueue.slice(0, MAX_QUEUE_SONGS);
+        }
+      } else {
+        return spotifyQueue.slice(0, MAX_QUEUE_SONGS);
+      }
+
+      // If our cached source tail now has fewer than 50 upcoming songs (e.g. user skipped ahead), fetch more from Spotify
+      if (sourceUpcoming.length < MAX_QUEUE_SONGS) {
+        const lastKnown = sourceUpcoming[sourceUpcoming.length - 1] ?? (curIdx >= 0 ? source.tracks[curIdx] : null);
+        const nextFetchOffset =
+          lastKnown && typeof lastKnown.listOffset === 'number' ? lastKnown.listOffset + 1 : null;
+        if (nextFetchOffset !== null && nextFetchOffset < source.total) {
+          const needed = MAX_QUEUE_SONGS - sourceUpcoming.length;
+          try {
+            const batch = await fetchTrackBatchFromSource(
+              source.type,
+              nextFetchOffset,
+              needed,
+              source.playlistId
+            );
+            if (batch && batch.tracks.length > 0) {
+              const appended = mergeUpcomingTracks(
+                sourceUpcoming,
+                batch.tracks,
+                currentTrack?.uri || '',
+                MAX_QUEUE_SONGS
+              );
+              sourceUpcoming = appended;
+              source.total = batch.total || source.total;
+              source.tracks = currentTrack ? [currentTrack, ...appended] : appended;
+            }
+          } catch {
+            // Keep available tracks if backfill fails
+          }
+        }
+      }
+
+      return mergeUpcomingTracks(
+        spotifyQueue,
+        sourceUpcoming,
+        currentTrack?.uri || '',
+        MAX_QUEUE_SONGS
+      );
+    },
+    [fetchTrackBatchFromSource]
+  );
+
   const refreshQueue = useCallback(
     async (force = false) => {
       if (!force && Date.now() - lastQueueFetchAtRef.current < 20_000) return;
       if (isNativeApp) {
         const tokens = nativeTokensRef.current;
         if (!tokens) return;
+        setQueueLoading(true);
         try {
           const res = await nativeFetchQueue(tokens);
           if (res.tokens !== tokens) {
             nativeTokensRef.current = res.tokens;
             setNativeTokens(res.tokens);
           }
+          const enriched = await expandQueueToMax(res.queue);
           lastQueueFetchAtRef.current = Date.now();
-          setLiveQueue(res.queue);
+          setLiveQueue(enriched);
         } catch {
           // Ignore transient error
+        } finally {
+          setQueueLoading(false);
         }
         return;
       }
 
       if (!sessionToken) return;
+      setQueueLoading(true);
       try {
         const res = await fetch('/api/spotify/queue', { headers: authHeaders() });
         if (res.ok) {
           const data = (await res.json()) as { queue: TrackItem[] };
+          const enriched = await expandQueueToMax(data.queue || []);
           lastQueueFetchAtRef.current = Date.now();
-          setLiveQueue(data.queue || []);
+          setLiveQueue(enriched);
         }
       } catch {
         // Ignore transient error
+      } finally {
+        setQueueLoading(false);
       }
     },
-    [authHeaders, isNativeApp, sessionToken]
+    [authHeaders, expandQueueToMax, isNativeApp, sessionToken]
   );
 
+  const syncLikedSnapshot = useCallback((snapshot: PagingCacheSnapshot) => {
+    setLiveLikedTracks(snapshot.tracks);
+    setLiveLikedStartOffset(snapshot.startOffset);
+    setLiveLikedTotal(snapshot.total);
+    setLiveLikedNextOffset(snapshot.nextOffset);
+    lastLikedFetchAtRef.current = snapshot.fetchedAt;
+  }, []);
+
   const fetchLikedTracks = useCallback(
-    async (append = false, force = false) => {
-      if (!append && !force && Date.now() - lastLikedFetchAtRef.current < 90_000) return;
-      const offset = append && likedNextOffsetRef.current !== null ? likedNextOffsetRef.current : 0;
+    async (mode: 'reset' | 'next' | 'prev' = 'reset', force = false) => {
+      if (likedFetchInFlightRef.current) return;
+      const cache = likedCacheRef.current;
+
+      if (mode === 'reset') {
+        if (!force && cache.hasData()) {
+          // Preserve user's scrolled 2-page window when returning to Liked Songs
+          if (cache.getStartOffset() > 0) return;
+          if (Date.now() - lastLikedFetchAtRef.current < 90_000) return;
+        }
+      }
+
+      // Fast-path: if the `next` slot is already cached (after stepping backward), promote it without a network call
+      if (mode === 'next' && cache.hasCachedNextPage()) {
+        const promoted = cache.stepForwardFromCache();
+        if (promoted) {
+          syncLikedSnapshot(promoted);
+          return;
+        }
+      }
+
+      let offset = 0;
+      if (mode === 'next') {
+        const nextOff = cache.getNextLoadOffset();
+        if (nextOff === null) return;
+        offset = nextOff;
+      } else if (mode === 'prev') {
+        const prevOff = cache.getPreviousLoadOffset();
+        if (prevOff === null) return;
+        offset = prevOff;
+      }
+
+      const applyLikedWindow = (
+        fetchedTracks: TrackItem[],
+        total: number,
+        apiNextOffset: number | null
+      ) => {
+        const snapshot =
+          mode === 'reset'
+            ? cache.reset('liked', fetchedTracks, total, apiNextOffset)
+            : mode === 'next'
+              ? cache.commitNextPage(offset, fetchedTracks, total, apiNextOffset)
+              : cache.commitPreviousPage(offset, fetchedTracks, total);
+        syncLikedSnapshot(snapshot);
+      };
 
       if (isNativeApp) {
         const tokens = nativeTokensRef.current;
         if (!tokens) return;
-        if (append) setLikedLoadingMore(true);
+        likedFetchInFlightRef.current = true;
+        if (mode === 'next') setLikedLoadingMore(true);
+        else if (mode === 'prev') setLikedLoadingPrev(true);
         else setLikedLoading(true);
         try {
-          const data = await nativeFetchLiked(tokens, offset);
+          const data = await nativeFetchLiked(tokens, offset, LIST_PAGE_SIZE);
           if (data.tokens !== tokens) {
             nativeTokensRef.current = data.tokens;
             setNativeTokens(data.tokens);
           }
-          setLiveLikedTracks((prev) => {
-            if (!append) return data.tracks;
-            const seen = new Set(prev.map((t) => t.id));
-            const merged = [...prev];
-            for (const track of data.tracks) {
-              if (!seen.has(track.id)) {
-                seen.add(track.id);
-                merged.push(track);
-              }
-            }
-            return merged;
-          });
-          setLiveLikedTotal(data.total);
-          likedNextOffsetRef.current = data.nextOffset;
-          setLiveLikedNextOffset(data.nextOffset);
-          lastLikedFetchAtRef.current = Date.now();
+          applyLikedWindow(data.tracks, data.total, data.nextOffset);
         } catch {
           showFeedback('Could not load Liked Songs');
         } finally {
+          likedFetchInFlightRef.current = false;
           setLikedLoading(false);
           setLikedLoadingMore(false);
+          setLikedLoadingPrev(false);
         }
         return;
       }
 
       if (!sessionToken) return;
-      if (append) setLikedLoadingMore(true);
+      likedFetchInFlightRef.current = true;
+      if (mode === 'next') setLikedLoadingMore(true);
+      else if (mode === 'prev') setLikedLoadingPrev(true);
       else setLikedLoading(true);
       try {
-        const res = await fetch(`/api/spotify/liked?limit=25&offset=${offset}`, {
-          headers: authHeaders(),
-        });
+        const res = await fetch(
+          `/api/spotify/liked?limit=${LIST_PAGE_SIZE}&offset=${offset}`,
+          { headers: authHeaders() }
+        );
         if (!res.ok) {
           showFeedback('Could not load Liked Songs');
           return;
@@ -602,31 +1032,17 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
           total: number;
           nextOffset: number | null;
         };
-        setLiveLikedTracks((prev) => {
-          if (!append) return data.tracks || [];
-          const seen = new Set(prev.map((t) => t.id));
-          const merged = [...prev];
-          for (const track of data.tracks || []) {
-            if (!seen.has(track.id)) {
-              seen.add(track.id);
-              merged.push(track);
-            }
-          }
-          return merged;
-        });
-        setLiveLikedTotal(data.total ?? 0);
-        const nextOff = data.nextOffset ?? null;
-        likedNextOffsetRef.current = nextOff;
-        setLiveLikedNextOffset(nextOff);
-        lastLikedFetchAtRef.current = Date.now();
+        applyLikedWindow(data.tracks || [], data.total ?? 0, data.nextOffset ?? null);
       } catch {
         showFeedback('Network error loading Liked Songs');
       } finally {
+        likedFetchInFlightRef.current = false;
         setLikedLoading(false);
         setLikedLoadingMore(false);
+        setLikedLoadingPrev(false);
       }
     },
-    [authHeaders, isNativeApp, sessionToken, showFeedback]
+    [authHeaders, isNativeApp, sessionToken, showFeedback, syncLikedSnapshot]
   );
 
   const refreshPlaylists = useCallback(
@@ -683,66 +1099,96 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
     [authHeaders, handleNativeAuthExpired, isNativeApp, sessionToken, showFeedback]
   );
 
+  const syncPlaylistSnapshot = useCallback((snapshot: PagingCacheSnapshot) => {
+    setPlaylistTracks(snapshot.tracks);
+    setPlaylistStartOffset(snapshot.startOffset);
+    setPlaylistTotal(snapshot.total);
+    setPlaylistNextOffset(snapshot.nextOffset);
+  }, []);
+
   const fetchPlaylistTracks = useCallback(
-    async (playlistId: string, append = false) => {
+    async (playlistId: string, mode: 'reset' | 'next' | 'prev' = 'reset', force = false) => {
+      if (playlistFetchInFlightRef.current && activePlaylistIdRef.current === playlistId) return;
       activePlaylistIdRef.current = playlistId;
-      if (!append) {
-        const cached = playlistTracksCacheRef.current.get(playlistId);
-        if (cached && Date.now() - cached.fetchedAt < 90_000) {
-          setPlaylistTracks(cached.tracks);
-          setPlaylistTotal(cached.total);
-          playlistNextOffsetRef.current = cached.nextOffset;
-          setPlaylistNextOffset(cached.nextOffset);
+      const cache = playlistCacheRef.current;
+
+      if (mode === 'reset') {
+        if (
+          !force &&
+          cache.getScopeKey() === playlistId &&
+          cache.hasData() &&
+          (cache.getStartOffset() > 0 || Date.now() - cache.getFetchedAt() < 90_000)
+        ) {
+          syncPlaylistSnapshot(cache.getSnapshot());
           setPlaylistTracksLoading(false);
           return;
         }
+        // Explicitly evict previous playlist's pages when switching playlists or forcing a refresh
+        const isSwitchingPlaylist = cache.getScopeKey() !== playlistId;
+        if (force || isSwitchingPlaylist) {
+          cache.clear();
+          if (isSwitchingPlaylist) {
+            setPlaylistTracks([]);
+            setPlaylistStartOffset(0);
+            setPlaylistTotal(0);
+            setPlaylistNextOffset(null);
+          }
+        }
       }
-      const offset = append && playlistNextOffsetRef.current !== null ? playlistNextOffsetRef.current : 0;
+
+      // Fast-path: promote cached `next` page for the active playlist without a network call
+      if (mode === 'next' && cache.getScopeKey() === playlistId && cache.hasCachedNextPage()) {
+        const promoted = cache.stepForwardFromCache();
+        if (promoted) {
+          syncPlaylistSnapshot(promoted);
+          return;
+        }
+      }
+
+      let offset = 0;
+      if (mode === 'next') {
+        const nextOff = cache.getScopeKey() === playlistId ? cache.getNextLoadOffset() : null;
+        if (nextOff === null) return;
+        offset = nextOff;
+      } else if (mode === 'prev') {
+        const prevOff = cache.getScopeKey() === playlistId ? cache.getPreviousLoadOffset() : null;
+        if (prevOff === null) return;
+        offset = prevOff;
+      }
+
+      const applyPlaylistWindow = (
+        fetchedTracks: TrackItem[],
+        total: number,
+        apiNextOffset: number | null
+      ) => {
+        const snapshot =
+          mode === 'reset' || cache.getScopeKey() !== playlistId
+            ? cache.reset(playlistId, fetchedTracks, total, apiNextOffset)
+            : mode === 'next'
+              ? cache.commitNextPage(offset, fetchedTracks, total, apiNextOffset)
+              : cache.commitPreviousPage(offset, fetchedTracks, total);
+        syncPlaylistSnapshot(snapshot);
+      };
 
       if (isNativeApp) {
         const tokens = nativeTokensRef.current;
         if (!tokens) {
           const previewList = PREVIEW_PLAYLIST_TRACKS[playlistId] || PREVIEW_TRACKS;
-          setPlaylistTracks(previewList);
-          setPlaylistTotal(previewList.length);
-          playlistNextOffsetRef.current = null;
-          setPlaylistNextOffset(null);
+          syncPlaylistSnapshot(cache.reset(playlistId, previewList, previewList.length, null));
           return;
         }
-        if (append) setPlaylistTracksLoadingMore(true);
+        playlistFetchInFlightRef.current = true;
+        if (mode === 'next') setPlaylistTracksLoadingMore(true);
+        else if (mode === 'prev') setPlaylistTracksLoadingPrev(true);
         else setPlaylistTracksLoading(true);
         try {
-          const data = await nativeFetchPlaylistTracks(tokens, playlistId, offset);
+          const data = await nativeFetchPlaylistTracks(tokens, playlistId, offset, LIST_PAGE_SIZE);
           if (data.tokens !== tokens) {
             nativeTokensRef.current = data.tokens;
             setNativeTokens(data.tokens);
           }
           if (activePlaylistIdRef.current !== playlistId) return;
-          setPlaylistTracks((prev) => {
-            const nextList = !append
-              ? data.tracks
-              : (() => {
-                  const seen = new Set(prev.map((t) => t.id));
-                  const merged = [...prev];
-                  for (const track of data.tracks) {
-                    if (!seen.has(track.id)) {
-                      seen.add(track.id);
-                      merged.push(track);
-                    }
-                  }
-                  return merged;
-                })();
-            playlistTracksCacheRef.current.set(playlistId, {
-              tracks: nextList,
-              total: data.total,
-              nextOffset: data.nextOffset,
-              fetchedAt: Date.now(),
-            });
-            return nextList;
-          });
-          setPlaylistTotal(data.total);
-          playlistNextOffsetRef.current = data.nextOffset;
-          setPlaylistNextOffset(data.nextOffset);
+          applyPlaylistWindow(data.tracks, data.total, data.nextOffset);
         } catch (err) {
           if (err instanceof Error && err.message === 'AUTH_EXPIRED') {
             handleNativeAuthExpired();
@@ -750,26 +1196,27 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
             showFeedback('Could not load playlist tracks');
           }
         } finally {
+          playlistFetchInFlightRef.current = false;
           setPlaylistTracksLoading(false);
           setPlaylistTracksLoadingMore(false);
+          setPlaylistTracksLoadingPrev(false);
         }
         return;
       }
 
       if (!sessionToken) {
         const previewList = PREVIEW_PLAYLIST_TRACKS[playlistId] || PREVIEW_TRACKS;
-        setPlaylistTracks(previewList);
-        setPlaylistTotal(previewList.length);
-        playlistNextOffsetRef.current = null;
-        setPlaylistNextOffset(null);
+        syncPlaylistSnapshot(cache.reset(playlistId, previewList, previewList.length, null));
         return;
       }
 
-      if (append) setPlaylistTracksLoadingMore(true);
+      playlistFetchInFlightRef.current = true;
+      if (mode === 'next') setPlaylistTracksLoadingMore(true);
+      else if (mode === 'prev') setPlaylistTracksLoadingPrev(true);
       else setPlaylistTracksLoading(true);
       try {
         const res = await fetch(
-          `/api/spotify/playlists/${encodeURIComponent(playlistId)}/tracks?limit=25&offset=${offset}`,
+          `/api/spotify/playlists/${encodeURIComponent(playlistId)}/tracks?limit=${LIST_PAGE_SIZE}&offset=${offset}`,
           { headers: authHeaders() }
         );
         if (!res.ok) {
@@ -782,40 +1229,17 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
           nextOffset: number | null;
         };
         if (activePlaylistIdRef.current !== playlistId) return;
-        const nextOff = data.nextOffset ?? null;
-        setPlaylistTracks((prev) => {
-          const nextList = !append
-            ? data.tracks || []
-            : (() => {
-                const seen = new Set(prev.map((t) => t.id));
-                const merged = [...prev];
-                for (const track of data.tracks || []) {
-                  if (!seen.has(track.id)) {
-                    seen.add(track.id);
-                    merged.push(track);
-                  }
-                }
-                return merged;
-              })();
-          playlistTracksCacheRef.current.set(playlistId, {
-            tracks: nextList,
-            total: data.total ?? 0,
-            nextOffset: nextOff,
-            fetchedAt: Date.now(),
-          });
-          return nextList;
-        });
-        setPlaylistTotal(data.total ?? 0);
-        playlistNextOffsetRef.current = nextOff;
-        setPlaylistNextOffset(nextOff);
+        applyPlaylistWindow(data.tracks || [], data.total ?? 0, data.nextOffset ?? null);
       } catch {
         showFeedback('Network error loading playlist');
       } finally {
+        playlistFetchInFlightRef.current = false;
         setPlaylistTracksLoading(false);
         setPlaylistTracksLoadingMore(false);
+        setPlaylistTracksLoadingPrev(false);
       }
     },
-    [authHeaders, handleNativeAuthExpired, isNativeApp, sessionToken, showFeedback]
+    [authHeaders, handleNativeAuthExpired, isNativeApp, sessionToken, showFeedback, syncPlaylistSnapshot]
   );
 
   const searchTracks = useCallback(
@@ -1303,13 +1727,19 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
     : isBtConnected && btFallbackPlayback?.device
       ? [btFallbackPlayback.device]
       : previewDevices;
-  const queue: TrackItem[] = isLiveMode && liveQueue.length > 0 ? liveQueue : PREVIEW_TRACKS;
+  const queue: TrackItem[] = isLiveMode
+    ? liveQueue
+    : isBtConnected
+      ? []
+      : PREVIEW_TRACKS;
   const previewLikedList = PREVIEW_TRACKS.filter((t) => Boolean(likedPreviewIds[t.id]));
   const likedTracks: TrackItem[] = isLiveMode ? liveLikedTracks : previewLikedList;
   const likedTotal = isLiveMode ? liveLikedTotal : previewLikedList.length;
   const likedHasMore = isLiveMode && liveLikedNextOffset !== null;
+  const likedHasPrev = isLiveMode && liveLikedStartOffset > 0;
   const playlists: PlaylistSummary[] = isLiveMode ? livePlaylists : PREVIEW_PLAYLISTS;
   const playlistHasMore = isLiveMode && playlistNextOffset !== null;
+  const playlistHasPrev = isLiveMode && playlistStartOffset > 0;
 
   const startClaimPolling = useCallback(
     (state: string, popup: Window | null) => {
@@ -1470,21 +1900,28 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
     setLiveState(null);
     setLiveDevices([]);
     setLiveQueue([]);
+    if (activeQueueSourceRef.current) {
+      activeQueueSourceRef.current.tracks.length = 0;
+      activeQueueSourceRef.current = null;
+    }
+    likedCacheRef.current.clear();
     setLiveLikedTracks([]);
+    setLiveLikedStartOffset(0);
     setLiveLikedTotal(0);
-    likedNextOffsetRef.current = null;
     setLiveLikedNextOffset(null);
     setLivePlaylists([]);
     setPlaylistsNeedsReconnect(false);
+    playlistCacheRef.current.clear();
+    activePlaylistIdRef.current = null;
     setPlaylistTracks([]);
+    setPlaylistStartOffset(0);
     setPlaylistTotal(0);
-    playlistNextOffsetRef.current = null;
     setPlaylistNextOffset(null);
     lastDevicesFetchAtRef.current = 0;
     lastQueueFetchAtRef.current = 0;
     lastLikedFetchAtRef.current = 0;
     lastPlaylistsFetchAtRef.current = 0;
-    playlistTracksCacheRef.current.clear();
+    clearBtImageCache();
     setSearchResults([]);
     setSearchError(null);
     setVolumeError(null);
@@ -1904,21 +2341,241 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
   }, [isLiveMode, isNativeApp, playback.repeat, sendNativeCommand, sendWebCommand]);
 
   const selectTrack = useCallback(
-    async (track: TrackItem, upcomingTracks?: TrackItem[], contextUri?: string) => {
+    async (
+      track: TrackItem,
+      upcomingTracks?: TrackItem[],
+      contextUri?: string,
+      source?: TrackPlaySource
+    ) => {
       if (isLiveMode) {
-        const uris = [track.uri];
-        if (!contextUri && upcomingTracks && upcomingTracks.length > 0) {
-          for (const next of upcomingTracks) {
-            if (next.uri !== track.uri && uris.length < 25) {
-              uris.push(next.uri);
-            }
-          }
-        }
+        let effectiveContextUri = contextUri;
+        let effectiveSource = source;
 
         const preferredDevice =
           liveDevices.find((d) => d.isActive) ||
           liveDevices.find((d) => d.type.toLowerCase() === 'smartphone') ||
           liveDevices[0];
+
+        // If tapping a song inside the Queue tab while playing from Liked Songs or a Playlist, keep source continuity
+        if (source?.type === 'queue' && activeQueueSourceRef.current) {
+          const activeSrc = activeQueueSourceRef.current;
+          if (
+            activeSrc.type === 'playlist' &&
+            activeSrc.playlistId &&
+            activeSrc.playlistUri &&
+            activeSrc.tracks.some((t) => sameTrackRef(t, track))
+          ) {
+            effectiveContextUri = activeSrc.playlistUri;
+            effectiveSource = {
+              type: 'playlist',
+              playlistId: activeSrc.playlistId,
+              playlistUri: activeSrc.playlistUri,
+              absoluteOffset:
+                typeof track.listOffset === 'number'
+                  ? track.listOffset
+                  : activeSrc.tracks.findIndex((t) => sameTrackRef(t, track)),
+            };
+          } else if (activeSrc.type === 'liked' && typeof track.listOffset === 'number') {
+            effectiveSource = { type: 'liked', absoluteOffset: track.listOffset };
+          }
+        }
+
+        // Optimistically update Now Playing immediately so the watch face switches without 1-2s lag
+        liveTrackTitleRef.current = track.title || '';
+        setNoActiveDevice(false);
+        setLiveState((prev) =>
+          prev
+            ? {
+                ...prev,
+                track,
+                progressMs: 0,
+                isPlaying: true,
+                isLiked: effectiveSource?.type === 'liked' ? true : prev.isLiked,
+              }
+            : {
+                isPlaying: true,
+                progressMs: 0,
+                shuffle: false,
+                repeat: 'off',
+                volumePercent: preferredDevice?.volumePercent ?? 65,
+                isLiked: effectiveSource?.type === 'liked',
+                device: preferredDevice ?? null,
+                track,
+              }
+        );
+
+        let collectedUpcoming = mergeUpcomingTracks(
+          upcomingTracks || [],
+          [],
+          track.uri,
+          MAX_QUEUE_SONGS
+        );
+
+        // Cross-page auto-queue for Liked Songs: reuse cached source tail first, then top up to 50 with a bounded timeout
+        if (effectiveSource?.type === 'liked') {
+          const prevSource = activeQueueSourceRef.current;
+          if (prevSource?.type === 'liked' && prevSource.tracks.length > 0 && collectedUpcoming.length < MAX_QUEUE_SONGS) {
+            const cachedIdx = prevSource.tracks.findIndex((t) => sameTrackRef(t, track));
+            if (cachedIdx >= 0 && cachedIdx + 1 < prevSource.tracks.length) {
+              collectedUpcoming = mergeUpcomingTracks(
+                collectedUpcoming,
+                prevSource.tracks.slice(cachedIdx + 1),
+                track.uri,
+                MAX_QUEUE_SONGS
+              );
+            }
+          }
+
+          const totalLiked = likedCacheRef.current.getTotal();
+          const lastKnown = collectedUpcoming[collectedUpcoming.length - 1];
+          const nextFetchOffset =
+            lastKnown && typeof lastKnown.listOffset === 'number'
+              ? lastKnown.listOffset + 1
+              : effectiveSource.absoluteOffset + 1 + collectedUpcoming.length;
+
+          if (
+            collectedUpcoming.length < MAX_QUEUE_SONGS &&
+            (totalLiked === 0 || nextFetchOffset < totalLiked)
+          ) {
+            const needed = MAX_QUEUE_SONGS - collectedUpcoming.length;
+            const initialUpcoming = collectedUpcoming;
+            const batchPromise = fetchTrackBatchFromSource('liked', nextFetchOffset, needed).catch(
+              () => null
+            );
+
+            // Wait up to 1.5s so normal links queue all 50 tracks into play(), while slow BT links never stall playback
+            let timedOut = false;
+            const batch = await Promise.race([
+              batchPromise,
+              new Promise<null>((resolve) => {
+                window.setTimeout(() => {
+                  timedOut = true;
+                  resolve(null);
+                }, 1500);
+              }),
+            ]);
+
+            if (batch && batch.tracks.length > 0) {
+              if (batch.total > 0) {
+                likedCacheRef.current.setTotal(batch.total);
+              }
+              collectedUpcoming = mergeUpcomingTracks(
+                collectedUpcoming,
+                batch.tracks,
+                track.uri,
+                MAX_QUEUE_SONGS
+              );
+            } else if (timedOut) {
+              // Keep the late batch result to populate the Queue tab once it arrives
+              void batchPromise.then((lateBatch) => {
+                if (!lateBatch || lateBatch.tracks.length === 0) return;
+                if (lateBatch.total > 0) {
+                  likedCacheRef.current.setTotal(lateBatch.total);
+                }
+                const fullUpcoming = mergeUpcomingTracks(
+                  initialUpcoming,
+                  lateBatch.tracks,
+                  track.uri,
+                  MAX_QUEUE_SONGS
+                );
+                if (
+                  activeQueueSourceRef.current?.type === 'liked' &&
+                  activeQueueSourceRef.current.tracks[0] &&
+                  sameTrackRef(activeQueueSourceRef.current.tracks[0], track)
+                ) {
+                  activeQueueSourceRef.current.tracks.length = 0;
+                  activeQueueSourceRef.current = {
+                    type: 'liked',
+                    total: lateBatch.total || likedCacheRef.current.getTotal(),
+                    tracks: [track, ...fullUpcoming],
+                  };
+                  setLiveQueue(fullUpcoming);
+                }
+              });
+            }
+          }
+
+          if (activeQueueSourceRef.current) {
+            activeQueueSourceRef.current.tracks.length = 0;
+          }
+          activeQueueSourceRef.current = {
+            type: 'liked',
+            total: likedCacheRef.current.getTotal(),
+            tracks: [track, ...collectedUpcoming],
+          };
+          setLiveQueue(collectedUpcoming);
+          lastQueueFetchAtRef.current = 0;
+        } else if (effectiveSource?.type === 'playlist') {
+          // Immediately warm queue with loaded window tracks, then backfill up to 50 in background without delaying playback
+          const playlistSourceTotal =
+            playlistCacheRef.current.getScopeKey() === effectiveSource.playlistId
+              ? playlistCacheRef.current.getTotal()
+              : 0;
+          if (activeQueueSourceRef.current) {
+            activeQueueSourceRef.current.tracks.length = 0;
+          }
+          activeQueueSourceRef.current = {
+            type: 'playlist',
+            playlistId: effectiveSource.playlistId,
+            playlistUri: effectiveSource.playlistUri,
+            total: playlistSourceTotal,
+            tracks: [track, ...collectedUpcoming],
+          };
+          setLiveQueue(collectedUpcoming);
+          lastQueueFetchAtRef.current = 0;
+
+          const lastKnown = collectedUpcoming[collectedUpcoming.length - 1];
+          const nextFetchOffset =
+            lastKnown && typeof lastKnown.listOffset === 'number'
+              ? lastKnown.listOffset + 1
+              : effectiveSource.absoluteOffset + 1 + collectedUpcoming.length;
+
+          if (
+            collectedUpcoming.length < MAX_QUEUE_SONGS &&
+            (playlistSourceTotal === 0 || nextFetchOffset < playlistSourceTotal)
+          ) {
+            const needed = MAX_QUEUE_SONGS - collectedUpcoming.length;
+            const targetPlaylistId = effectiveSource.playlistId;
+            const targetPlaylistUri = effectiveSource.playlistUri;
+            const initialUpcoming = collectedUpcoming;
+            void fetchTrackBatchFromSource('playlist', nextFetchOffset, needed, targetPlaylistId)
+              .then((batch) => {
+                if (!batch || batch.tracks.length === 0) return;
+                const fullUpcoming = mergeUpcomingTracks(
+                  initialUpcoming,
+                  batch.tracks,
+                  track.uri,
+                  MAX_QUEUE_SONGS
+                );
+                if (
+                  activeQueueSourceRef.current?.type === 'playlist' &&
+                  activeQueueSourceRef.current.playlistId === targetPlaylistId
+                ) {
+                  activeQueueSourceRef.current.tracks.length = 0;
+                  activeQueueSourceRef.current = {
+                    type: 'playlist',
+                    playlistId: targetPlaylistId,
+                    playlistUri: targetPlaylistUri,
+                    total: batch.total || playlistSourceTotal,
+                    tracks: [track, ...fullUpcoming],
+                  };
+                  setLiveQueue(fullUpcoming);
+                }
+              })
+              .catch(() => undefined);
+          }
+        } else if (effectiveSource?.type === 'search') {
+          if (activeQueueSourceRef.current) {
+            activeQueueSourceRef.current.tracks.length = 0;
+            activeQueueSourceRef.current = null;
+          }
+          lastQueueFetchAtRef.current = 0;
+        } else if (collectedUpcoming.length > 0) {
+          setLiveQueue(collectedUpcoming);
+          lastQueueFetchAtRef.current = 0;
+        }
+
+        const uris = [track.uri, ...collectedUpcoming.slice(0, MAX_QUEUE_SONGS).map((t) => t.uri)];
 
         if (isNativeApp) {
           const tokens = nativeTokensRef.current;
@@ -1926,10 +2583,10 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
           try {
             const res = await nativePlayTracks(
               tokens,
-              contextUri ? undefined : uris,
+              effectiveContextUri ? undefined : uris,
               preferredDevice?.id,
-              contextUri,
-              contextUri ? track.uri : undefined
+              effectiveContextUri,
+              effectiveContextUri ? track.uri : undefined
             );
             if (res.tokens !== tokens) {
               nativeTokensRef.current = res.tokens;
@@ -1951,8 +2608,8 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
             method: 'PUT',
             headers: authHeaders(),
             body: JSON.stringify(
-              contextUri
-                ? { contextUri, offsetUri: track.uri, deviceId: preferredDevice?.id }
+              effectiveContextUri
+                ? { contextUri: effectiveContextUri, offsetUri: track.uri, deviceId: preferredDevice?.id }
                 : { uris, deviceId: preferredDevice?.id }
             ),
           });
@@ -1986,7 +2643,16 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
         isLiked: Boolean(likedPreviewIds[track.id]),
       }));
     },
-    [authHeaders, fetchLiveState, isLiveMode, isNativeApp, likedPreviewIds, liveDevices, showFeedback]
+    [
+      authHeaders,
+      fetchLiveState,
+      fetchTrackBatchFromSource,
+      isLiveMode,
+      isNativeApp,
+      likedPreviewIds,
+      liveDevices,
+      showFeedback,
+    ]
   );
 
   const transferDevice = useCallback(
@@ -2013,24 +2679,38 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
     [isLiveMode, isNativeApp, previewDevices, sendNativeCommand, sendWebCommand]
   );
 
-  const refreshLikedTracks = useCallback(() => {
-    void fetchLikedTracks(false);
-  }, [fetchLikedTracks]);
+  const refreshLikedTracks = useCallback(
+    (force = false) => {
+      void fetchLikedTracks('reset', force);
+    },
+    [fetchLikedTracks]
+  );
 
   const loadMoreLikedTracks = useCallback(() => {
-    void fetchLikedTracks(true);
+    void fetchLikedTracks('next');
+  }, [fetchLikedTracks]);
+
+  const loadPreviousLikedTracks = useCallback(() => {
+    void fetchLikedTracks('prev');
   }, [fetchLikedTracks]);
 
   const openPlaylist = useCallback(
-    (playlistId: string) => {
-      void fetchPlaylistTracks(playlistId, false);
+    (playlistId: string, force = false) => {
+      void fetchPlaylistTracks(playlistId, 'reset', force);
     },
     [fetchPlaylistTracks]
   );
 
   const loadMorePlaylistTracks = useCallback(
     (playlistId: string) => {
-      void fetchPlaylistTracks(playlistId, true);
+      void fetchPlaylistTracks(playlistId, 'next');
+    },
+    [fetchPlaylistTracks]
+  );
+
+  const loadPreviousPlaylistTracks = useCallback(
+    (playlistId: string) => {
+      void fetchPlaylistTracks(playlistId, 'prev');
     },
     [fetchPlaylistTracks]
   );
@@ -2048,19 +2728,26 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
     playback,
     devices,
     queue,
+    queueLoading,
     likedTracks,
+    likedStartOffset: isLiveMode ? liveLikedStartOffset : 0,
     likedTotal,
     likedLoading,
     likedLoadingMore,
+    likedLoadingPrev,
     likedHasMore,
+    likedHasPrev,
     playlists,
     playlistsLoading,
     playlistsNeedsReconnect,
     playlistTracks,
+    playlistStartOffset: isLiveMode ? playlistStartOffset : 0,
     playlistTotal,
     playlistTracksLoading,
     playlistTracksLoadingMore,
+    playlistTracksLoadingPrev,
     playlistHasMore,
+    playlistHasPrev,
     searchResults,
     searchLoading,
     searchError,
@@ -2091,9 +2778,11 @@ export function useSpotifyController(options?: { aodMode?: boolean }) {
     refreshQueue,
     refreshLikedTracks,
     loadMoreLikedTracks,
+    loadPreviousLikedTracks,
     refreshPlaylists,
     openPlaylist,
     loadMorePlaylistTracks,
+    loadPreviousPlaylistTracks,
     searchTracks,
     clearSearch,
   };

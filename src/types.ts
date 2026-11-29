@@ -13,7 +13,14 @@ export interface TrackItem {
   durationMs: number;
   artworkUrl: string;
   accentTint?: string;
+  listOffset?: number;
 }
+
+export type TrackPlaySource =
+  | { type: 'liked'; absoluteOffset: number }
+  | { type: 'playlist'; playlistId: string; playlistUri: string; absoluteOffset: number }
+  | { type: 'queue' }
+  | { type: 'search' };
 
 export interface PlaylistSummary {
   id: string;

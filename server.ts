@@ -699,7 +699,7 @@ async function startServer(): Promise<void> {
           album?: { name: string; images?: Array<{ url: string }> };
         }>;
       };
-      const items = (data.queue || []).slice(0, 12).map((item) => ({
+      const items = (data.queue || []).slice(0, 50).map((item) => ({
         id: item.id,
         uri: item.uri,
         title: item.name,
@@ -719,9 +719,9 @@ async function startServer(): Promise<void> {
 
   // User's Liked Songs (Saved Tracks)
   app.get('/api/spotify/liked', requireAuth, async (req: AuthedRequest, res: Response) => {
-    const rawLimit = Number(req.query.limit ?? 25);
+    const rawLimit = Number(req.query.limit ?? 15);
     const rawOffset = Number(req.query.offset ?? 0);
-    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.round(rawLimit))) : 25;
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.round(rawLimit))) : 15;
     const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.min(10000, Math.round(rawOffset))) : 0;
 
     try {
@@ -748,10 +748,20 @@ async function startServer(): Promise<void> {
         }>;
       };
 
-      const tracks = (data.items || [])
-        .map((entry) => entry.track)
-        .filter((item): item is NonNullable<typeof item> => Boolean(item && item.id && item.uri))
-        .map((item) => ({
+      const tracks: Array<{
+        id: string;
+        uri: string;
+        title: string;
+        artist: string;
+        album: string;
+        durationMs: number;
+        artworkUrl: string;
+        listOffset: number;
+      }> = [];
+      (data.items || []).forEach((entry, rawIdx) => {
+        const item = entry?.track;
+        if (!item || !item.id || !item.uri) return;
+        tracks.push({
           id: item.id,
           uri: item.uri,
           title: item.name,
@@ -762,7 +772,9 @@ async function startServer(): Promise<void> {
             item.album?.images?.[item.album.images.length - 1]?.url ||
             item.album?.images?.[0]?.url ||
             '',
-        }));
+          listOffset: offset + rawIdx,
+        });
+      });
 
       res.json({
         tracks,
@@ -777,7 +789,7 @@ async function startServer(): Promise<void> {
   // User's Playlists
   app.get('/api/spotify/playlists', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
-      const plRes = await spotifyFetch(req.spotifySession!, '/me/playlists?limit=20');
+      const plRes = await spotifyFetch(req.spotifySession!, '/me/playlists?limit=50');
       if (plRes.status === 403) {
         res.status(403).json({ error: 'Reconnect Spotify to grant playlist access', needsReconnect: true });
         return;
@@ -820,9 +832,9 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Invalid playlist ID' });
       return;
     }
-    const rawLimit = Number(req.query.limit ?? 25);
+    const rawLimit = Number(req.query.limit ?? 15);
     const rawOffset = Number(req.query.offset ?? 0);
-    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.round(rawLimit))) : 25;
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.round(rawLimit))) : 15;
     const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.min(10000, Math.round(rawOffset))) : 0;
 
     try {
@@ -853,10 +865,20 @@ async function startServer(): Promise<void> {
         next?: string | null;
         items?: Array<{ item?: RawTrack | null; track?: RawTrack | null } | null>;
       };
-      const tracks = (data.items || [])
-        .map((entry) => entry?.item || entry?.track || null)
-        .filter((item): item is RawTrack => Boolean(item && item.id && item.uri && item.uri.startsWith('spotify:track:')))
-        .map((item) => ({
+      const tracks: Array<{
+        id: string;
+        uri: string;
+        title: string;
+        artist: string;
+        album: string;
+        durationMs: number;
+        artworkUrl: string;
+        listOffset: number;
+      }> = [];
+      (data.items || []).forEach((entry, rawIdx) => {
+        const item = entry?.item || entry?.track || null;
+        if (!item || !item.id || !item.uri || !item.uri.startsWith('spotify:track:')) return;
+        tracks.push({
           id: item.id,
           uri: item.uri,
           title: item.name,
@@ -867,7 +889,9 @@ async function startServer(): Promise<void> {
             item.album?.images?.[item.album.images.length - 1]?.url ||
             item.album?.images?.[0]?.url ||
             '',
-        }));
+          listOffset: offset + rawIdx,
+        });
+      });
       res.json({
         tracks,
         total: data.total ?? tracks.length,
@@ -963,7 +987,7 @@ async function startServer(): Promise<void> {
           validatedOffsetUri = offsetUri;
         }
       } else if (rawUris) {
-        if (rawUris.length === 0 || rawUris.length > 30) {
+        if (rawUris.length === 0 || rawUris.length > 60) {
           res.status(400).json({ error: 'Invalid track list length' });
           return;
         }

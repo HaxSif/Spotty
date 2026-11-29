@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { App as CapacitorApp } from '@capacitor/app';
 import {
   Battery,
@@ -41,6 +41,7 @@ import type {
   PlaybackState,
   PlaylistSummary,
   TrackItem,
+  TrackPlaySource,
   WatchScreen,
 } from '../types';
 import {
@@ -52,24 +53,32 @@ import {
 } from '../lib/pulseBluetooth';
 import { AlbumArt } from './AlbumArt';
 import { SplashOverlay } from './SplashOverlay';
+import { TrackListView } from './TrackListView';
 
 interface WatchControllerProps {
   playback: PlaybackState;
   devices: PlaybackDevice[];
   queue: TrackItem[];
+  queueLoading: boolean;
   likedTracks: TrackItem[];
+  likedStartOffset: number;
   likedTotal: number;
   likedLoading: boolean;
   likedLoadingMore: boolean;
+  likedLoadingPrev: boolean;
   likedHasMore: boolean;
+  likedHasPrev: boolean;
   playlists: PlaylistSummary[];
   playlistsLoading: boolean;
   playlistsNeedsReconnect: boolean;
   playlistTracks: TrackItem[];
+  playlistStartOffset: number;
   playlistTotal: number;
   playlistTracksLoading: boolean;
   playlistTracksLoadingMore: boolean;
+  playlistTracksLoadingPrev: boolean;
   playlistHasMore: boolean;
+  playlistHasPrev: boolean;
   searchResults: TrackItem[];
   searchLoading: boolean;
   searchError: string | null;
@@ -98,7 +107,12 @@ interface WatchControllerProps {
   onToggleLike?: () => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
-  onSelectTrack: (track: TrackItem, upcomingTracks?: TrackItem[], contextUri?: string) => void;
+  onSelectTrack: (
+    track: TrackItem,
+    upcomingTracks?: TrackItem[],
+    contextUri?: string,
+    source?: TrackPlaySource
+  ) => void;
   onTransferDevice: (deviceId: string) => void;
   onConnectSpotify: () => void;
   onDisconnectSpotify: () => void;
@@ -106,12 +120,14 @@ interface WatchControllerProps {
   onConnectBtDevice: (address?: string) => void;
   onDisconnectBt: () => void;
   onRefreshDevices: () => void;
-  onRefreshQueue: () => void;
-  onRefreshLiked: () => void;
+  onRefreshQueue: (force?: boolean) => void;
+  onRefreshLiked: (force?: boolean) => void;
   onLoadMoreLiked: () => void;
-  onRefreshPlaylists: () => void;
-  onOpenPlaylist: (playlistId: string) => void;
+  onLoadPreviousLiked: () => void;
+  onRefreshPlaylists: (force?: boolean) => void;
+  onOpenPlaylist: (playlistId: string, force?: boolean) => void;
   onLoadMorePlaylistTracks: (playlistId: string) => void;
+  onLoadPreviousPlaylistTracks: (playlistId: string) => void;
   onSearchTracks: (query: string) => void;
   onClearSearch: () => void;
 }
@@ -166,7 +182,12 @@ const AOD_BRIGHTNESS_KEY = 'spotty_aod_brightness_v1';
 const AUTO_AOD_KEY = 'spotty_auto_aod_v1';
 
 type AutoAodOption = 0 | 30 | 60;
-type PlayingOrigin = 'liked' | { type: 'playlist'; playlist: PlaylistSummary } | 'queue' | 'search' | null;
+type PlayingOrigin =
+  | { type: 'liked'; offset?: number }
+  | { type: 'playlist'; playlist: PlaylistSummary; offset?: number }
+  | 'queue'
+  | 'search'
+  | null;
 
 function loadSavedAodBrightness(): 'dim' | 'glow' {
   try {
@@ -294,19 +315,26 @@ export const WatchController = memo(function WatchController({
   playback,
   devices,
   queue,
+  queueLoading,
   likedTracks,
+  likedStartOffset,
   likedTotal,
   likedLoading,
   likedLoadingMore,
+  likedLoadingPrev,
   likedHasMore,
+  likedHasPrev,
   playlists,
   playlistsLoading,
   playlistsNeedsReconnect,
   playlistTracks,
+  playlistStartOffset,
   playlistTotal,
   playlistTracksLoading,
   playlistTracksLoadingMore,
+  playlistTracksLoadingPrev,
   playlistHasMore,
+  playlistHasPrev,
   searchResults,
   searchLoading,
   searchError,
@@ -345,9 +373,11 @@ export const WatchController = memo(function WatchController({
   onRefreshQueue,
   onRefreshLiked,
   onLoadMoreLiked,
+  onLoadPreviousLiked,
   onRefreshPlaylists,
   onOpenPlaylist,
   onLoadMorePlaylistTracks,
+  onLoadPreviousPlaylistTracks,
   onSearchTracks,
   onClearSearch,
 }: WatchControllerProps) {
@@ -385,7 +415,20 @@ export const WatchController = memo(function WatchController({
   const libraryScrollRef = useRef<HTMLDivElement | null>(null);
   const searchScrollRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTopRef = useRef<Record<string, number>>({});
-  const pendingCenterTrackRef = useRef<{ listKey: string; autoLoadsLeft: number } | null>(null);
+  const scrollAnchorRef = useRef<{
+    listKey: string;
+    trackKey: string;
+    offsetFromTop: number;
+    direction: 'next' | 'prev';
+    prevFirstKey: string;
+  } | null>(null);
+  const pendingCenterTrackRef = useRef<{
+    listKey: string;
+    direction: 'forward' | 'backward';
+    stepsLeft: number;
+    targetOffset: number | null;
+    triedFlip: boolean;
+  } | null>(null);
   const preMuteVolumeRef = useRef<number>(65);
   const swipeStartRef = useRef<{ x: number; y: number; width: number; height: number; fromEdge: boolean } | null>(null);
 
@@ -507,6 +550,89 @@ export const WatchController = memo(function WatchController({
     };
   }, []);
 
+  const captureScrollAnchor = useCallback((listKey: string, direction: 'next' | 'prev') => {
+    const container = libraryScrollRef.current;
+    if (!container) return;
+    const rows = Array.from(container.querySelectorAll<HTMLElement>('[data-track-key]'));
+    if (rows.length === 0) return;
+    const viewTop = container.scrollTop;
+    const viewBottom = viewTop + container.clientHeight;
+    let chosen: HTMLElement | null = null;
+    if (direction === 'next') {
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const row = rows[i];
+        if (row.offsetTop < viewBottom && row.offsetTop + row.offsetHeight > viewTop) {
+          chosen = row;
+          break;
+        }
+      }
+      if (!chosen) chosen = rows[rows.length - 1];
+    } else {
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (row.offsetTop + row.offsetHeight > viewTop) {
+          chosen = row;
+          break;
+        }
+      }
+      if (!chosen) chosen = rows[0];
+    }
+    const trackKey = chosen?.getAttribute('data-track-key');
+    const prevFirstKey = rows[0]?.getAttribute('data-track-key') || '';
+    if (chosen && trackKey) {
+      scrollAnchorRef.current = {
+        listKey,
+        trackKey,
+        offsetFromTop: chosen.offsetTop - container.scrollTop,
+        direction,
+        prevFirstKey,
+      };
+    }
+  }, []);
+
+  // Keep visual scroll position anchored when the 2-page sliding window drops Page 1 or prepends a previous page
+  useLayoutEffect(() => {
+    if (screen !== 'queue') return;
+    const anchor = scrollAnchorRef.current;
+    if (!anchor || anchor.listKey !== activeLibraryScrollKey) return;
+    const container = libraryScrollRef.current;
+    if (!container) return;
+
+    const isStillLoading =
+      activeLibraryScrollKey === 'liked'
+        ? likedLoadingMore || likedLoadingPrev
+        : playlistTracksLoadingMore || playlistTracksLoadingPrev;
+    if (isStillLoading) return;
+
+    const rows = container.querySelectorAll<HTMLElement>('[data-track-key]');
+    let match: HTMLElement | null = null;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].getAttribute('data-track-key') === anchor.trackKey) {
+        match = rows[i];
+        break;
+      }
+    }
+    const newFirstKey = rows[0]?.getAttribute('data-track-key') || '';
+    scrollAnchorRef.current = null;
+    if (match) {
+      // On 'prev', nudge up slightly (~76px = 1 row) only if a new previous page actually prepended
+      const prepended = anchor.direction === 'prev' && newFirstKey !== anchor.prevFirstKey;
+      const nudge = prepended ? -76 : 0;
+      const nextTop = Math.max(0, match.offsetTop - anchor.offsetFromTop + nudge);
+      container.scrollTop = nextTop;
+      savedScrollTopRef.current[activeLibraryScrollKey] = nextTop;
+    }
+  }, [
+    activeLibraryScrollKey,
+    likedLoadingMore,
+    likedLoadingPrev,
+    likedTracks,
+    playlistTracks,
+    playlistTracksLoadingMore,
+    playlistTracksLoadingPrev,
+    screen,
+  ]);
+
   // Restore saved scroll position OR center the Now Playing track when jumping from Song Name
   useEffect(() => {
     if (screen === 'queue') {
@@ -528,31 +654,90 @@ export const WatchController = memo(function WatchController({
             return;
           }
 
-          // If current Liked Song is further down the list, auto-load additional pages to find it
+          // If current track is outside the active 2-page window, scan forward OR backward cleanly
           if (activeLibraryScrollKey === 'liked') {
-            if (likedLoading || likedLoadingMore) return;
-            if (likedHasMore && pending.autoLoadsLeft > 0) {
-              pending.autoLoadsLeft -= 1;
-              onLoadMoreLiked();
-              return;
+            if (likedLoading || likedLoadingMore || likedLoadingPrev) return;
+            if (pending.direction === 'backward') {
+              if (pending.targetOffset !== null && pending.targetOffset < 15 && likedHasPrev) {
+                pending.direction = 'forward';
+                pending.triedFlip = true;
+                pending.stepsLeft = 1;
+                onRefreshLiked(true);
+                return;
+              }
+              if (likedHasPrev && pending.stepsLeft > 0) {
+                pending.stepsLeft -= 1;
+                onLoadPreviousLiked();
+                return;
+              }
+              if (!pending.triedFlip && likedHasMore) {
+                pending.direction = 'forward';
+                pending.triedFlip = true;
+                pending.stepsLeft = 4;
+                onLoadMoreLiked();
+                return;
+              }
+            } else {
+              if (likedHasMore && pending.stepsLeft > 0) {
+                pending.stepsLeft -= 1;
+                onLoadMoreLiked();
+                return;
+              }
+              if (!pending.triedFlip && likedHasPrev) {
+                pending.direction = 'backward';
+                pending.triedFlip = true;
+                pending.stepsLeft = 4;
+                onLoadPreviousLiked();
+                return;
+              }
             }
           } else if (
             activeLibraryScrollKey.startsWith('playlist:') &&
             activePlaylistView &&
             activePlaylistView !== 'liked'
           ) {
-            if (playlistTracksLoading || playlistTracksLoadingMore) return;
-            if (playlistHasMore && pending.autoLoadsLeft > 0) {
-              pending.autoLoadsLeft -= 1;
-              onLoadMorePlaylistTracks(activePlaylistView.id);
-              return;
+            if (playlistTracksLoading || playlistTracksLoadingMore || playlistTracksLoadingPrev) return;
+            if (pending.direction === 'backward') {
+              if (pending.targetOffset !== null && pending.targetOffset < 15 && playlistHasPrev) {
+                pending.direction = 'forward';
+                pending.triedFlip = true;
+                pending.stepsLeft = 1;
+                onOpenPlaylist(activePlaylistView.id, true);
+                return;
+              }
+              if (playlistHasPrev && pending.stepsLeft > 0) {
+                pending.stepsLeft -= 1;
+                onLoadPreviousPlaylistTracks(activePlaylistView.id);
+                return;
+              }
+              if (!pending.triedFlip && playlistHasMore) {
+                pending.direction = 'forward';
+                pending.triedFlip = true;
+                pending.stepsLeft = 4;
+                onLoadMorePlaylistTracks(activePlaylistView.id);
+                return;
+              }
+            } else {
+              if (playlistHasMore && pending.stepsLeft > 0) {
+                pending.stepsLeft -= 1;
+                onLoadMorePlaylistTracks(activePlaylistView.id);
+                return;
+              }
+              if (!pending.triedFlip && playlistHasPrev) {
+                pending.direction = 'backward';
+                pending.triedFlip = true;
+                pending.stepsLeft = 4;
+                onLoadPreviousPlaylistTracks(activePlaylistView.id);
+                return;
+              }
             }
           }
 
-          // Fallback to last remembered scroll position if track isn't in loaded window
+          // Fallback to last remembered scroll position if track isn't in scanned range
           pendingCenterTrackRef.current = null;
         }
 
+        if (scrollAnchorRef.current) return;
         const saved = savedScrollTopRef.current[activeLibraryScrollKey];
         container.scrollTop = typeof saved === 'number' ? saved : 0;
       });
@@ -572,15 +757,23 @@ export const WatchController = memo(function WatchController({
     activeLibraryScrollKey,
     activePlaylistView,
     likedHasMore,
+    likedHasPrev,
     likedLoading,
     likedLoadingMore,
-    likedTracks.length,
+    likedLoadingPrev,
+    likedTracks,
     onLoadMoreLiked,
     onLoadMorePlaylistTracks,
+    onLoadPreviousLiked,
+    onLoadPreviousPlaylistTracks,
+    onOpenPlaylist,
+    onRefreshLiked,
     playlistHasMore,
-    playlistTracks.length,
+    playlistHasPrev,
+    playlistTracks,
     playlistTracksLoading,
     playlistTracksLoadingMore,
+    playlistTracksLoadingPrev,
     playlists.length,
     queue.length,
     screen,
@@ -941,13 +1134,29 @@ export const WatchController = memo(function WatchController({
   // Clicking the Song Name on Home jumps directly to the Now Playing track's scrolling position in Liked Songs (or active playlist)
   const handleSongNameClick = () => {
     const inLoadedLiked = likedTracks.some((t) => isSameTrack(t, playback.track));
+    const isLikedOrigin =
+      Boolean(playingOrigin && typeof playingOrigin === 'object' && playingOrigin.type === 'liked');
     const isFromLiked =
-      playingOrigin === 'liked' ||
-      (playingOrigin === null && (inLoadedLiked || playback.isLiked));
+      isLikedOrigin || (playingOrigin === null && (inLoadedLiked || playback.isLiked));
 
     if (isFromLiked) {
       triggerWatchHaptic(12);
-      pendingCenterTrackRef.current = { listKey: 'liked', autoLoadsLeft: 3 };
+      const targetOffset =
+        playingOrigin &&
+        typeof playingOrigin === 'object' &&
+        playingOrigin.type === 'liked' &&
+        typeof playingOrigin.offset === 'number'
+          ? playingOrigin.offset
+          : null;
+      const direction: 'forward' | 'backward' =
+        targetOffset !== null && targetOffset < likedStartOffset ? 'backward' : 'forward';
+      pendingCenterTrackRef.current = {
+        listKey: 'liked',
+        direction,
+        stepsLeft: 4,
+        targetOffset,
+        triedFlip: false,
+      };
       setLibraryTab('playlists');
       setActivePlaylistView('liked');
       onRefreshLiked();
@@ -957,9 +1166,15 @@ export const WatchController = memo(function WatchController({
 
     if (playingOrigin && typeof playingOrigin === 'object' && playingOrigin.type === 'playlist') {
       triggerWatchHaptic(12);
+      const targetOffset = typeof playingOrigin.offset === 'number' ? playingOrigin.offset : null;
+      const direction: 'forward' | 'backward' =
+        targetOffset !== null && targetOffset < playlistStartOffset ? 'backward' : 'forward';
       pendingCenterTrackRef.current = {
         listKey: `playlist:${playingOrigin.playlist.id}`,
-        autoLoadsLeft: 2,
+        direction,
+        stepsLeft: 4,
+        targetOffset,
+        triedFlip: false,
       };
       setLibraryTab('playlists');
       setActivePlaylistView(playingOrigin.playlist);
@@ -1008,6 +1223,136 @@ export const WatchController = memo(function WatchController({
   const openVolume = () => {
     setScreen('volume');
   };
+
+  // Stable memoized callbacks for TrackListView so 1-second progressMs ticks never re-render track lists
+  const handleSelectLikedItem = useCallback(
+    (item: TrackItem, idx: number) => {
+      triggerWatchHaptic(12);
+      const absoluteOffset = item.listOffset ?? likedStartOffset + idx;
+      setPlayingOrigin({ type: 'liked', offset: absoluteOffset });
+      onSelectTrack(item, likedTracks.slice(idx + 1, idx + 51), undefined, {
+        type: 'liked',
+        absoluteOffset,
+      });
+      setScreen('player');
+    },
+    [likedStartOffset, likedTracks, onSelectTrack]
+  );
+
+  const handleLoadMoreLikedClick = useCallback(() => {
+    triggerWatchHaptic(10);
+    captureScrollAnchor('liked', 'next');
+    onLoadMoreLiked();
+  }, [captureScrollAnchor, onLoadMoreLiked]);
+
+  const handleLoadPrevLikedClick = useCallback(() => {
+    triggerWatchHaptic(10);
+    captureScrollAnchor('liked', 'prev');
+    onLoadPreviousLiked();
+  }, [captureScrollAnchor, onLoadPreviousLiked]);
+
+  const handleResetLikedToTop = useCallback(() => {
+    triggerWatchHaptic(12);
+    scrollAnchorRef.current = null;
+    pendingCenterTrackRef.current = null;
+    savedScrollTopRef.current['liked'] = 0;
+    if (libraryScrollRef.current) {
+      libraryScrollRef.current.scrollTop = 0;
+    }
+    onRefreshLiked(true);
+  }, [onRefreshLiked]);
+
+  const handleSelectPlaylistItem = useCallback(
+    (item: TrackItem, idx: number) => {
+      if (!activePlaylistView || activePlaylistView === 'liked') return;
+      triggerWatchHaptic(12);
+      const absoluteOffset = item.listOffset ?? playlistStartOffset + idx;
+      setPlayingOrigin({ type: 'playlist', playlist: activePlaylistView, offset: absoluteOffset });
+      onSelectTrack(item, playlistTracks.slice(idx + 1, idx + 51), activePlaylistView.uri, {
+        type: 'playlist',
+        playlistId: activePlaylistView.id,
+        playlistUri: activePlaylistView.uri,
+        absoluteOffset,
+      });
+      setScreen('player');
+    },
+    [activePlaylistView, onSelectTrack, playlistStartOffset, playlistTracks]
+  );
+
+  const handleLoadMorePlaylistClick = useCallback(() => {
+    if (!activePlaylistView || activePlaylistView === 'liked') return;
+    triggerWatchHaptic(10);
+    captureScrollAnchor(`playlist:${activePlaylistView.id}`, 'next');
+    onLoadMorePlaylistTracks(activePlaylistView.id);
+  }, [activePlaylistView, captureScrollAnchor, onLoadMorePlaylistTracks]);
+
+  const handleLoadPrevPlaylistClick = useCallback(() => {
+    if (!activePlaylistView || activePlaylistView === 'liked') return;
+    triggerWatchHaptic(10);
+    captureScrollAnchor(`playlist:${activePlaylistView.id}`, 'prev');
+    onLoadPreviousPlaylistTracks(activePlaylistView.id);
+  }, [activePlaylistView, captureScrollAnchor, onLoadPreviousPlaylistTracks]);
+
+  const handleResetPlaylistToTop = useCallback(() => {
+    if (!activePlaylistView || activePlaylistView === 'liked') return;
+    triggerWatchHaptic(12);
+    const listKey = `playlist:${activePlaylistView.id}`;
+    scrollAnchorRef.current = null;
+    pendingCenterTrackRef.current = null;
+    savedScrollTopRef.current[listKey] = 0;
+    if (libraryScrollRef.current) {
+      libraryScrollRef.current.scrollTop = 0;
+    }
+    onOpenPlaylist(activePlaylistView.id, true);
+  }, [activePlaylistView, onOpenPlaylist]);
+
+  const handleSelectQueueItem = useCallback(
+    (item: TrackItem, idx: number) => {
+      triggerWatchHaptic(12);
+      setPlayingOrigin('queue');
+      onSelectTrack(item, queue.slice(idx + 1, idx + 51), undefined, { type: 'queue' });
+      setScreen('player');
+    },
+    [onSelectTrack, queue]
+  );
+
+  const handleSelectSearchItem = useCallback(
+    (item: TrackItem) => {
+      triggerWatchHaptic(12);
+      setPlayingOrigin('search');
+      setRecentSearches(saveRecentSearch(searchQuery));
+      onSelectTrack(item, undefined, undefined, { type: 'search' });
+      setScreen('player');
+    },
+    [onSelectTrack, searchQuery]
+  );
+
+  const activeTrackRangeLabel = useMemo(() => {
+    if (libraryTab !== 'playlists' || activePlaylistView === null) return '';
+    const isLiked = activePlaylistView === 'liked';
+    const items = isLiked ? likedTracks : playlistTracks;
+    const total = isLiked ? likedTotal : playlistTotal;
+    const startOff = isLiked ? likedStartOffset : playlistStartOffset;
+    if (items.length === 0) return `${total} tracks`;
+    const firstNum = (items[0].listOffset ?? startOff) + 1;
+    const lastNum = Math.min(
+      total > 0 ? total : startOff + items.length,
+      (items[items.length - 1].listOffset ?? startOff + items.length - 1) + 1
+    );
+    if (total > items.length || startOff > 0) {
+      return `${firstNum}–${lastNum} of ${total}`;
+    }
+    return `${total} ${total === 1 ? 'track' : 'tracks'}`;
+  }, [
+    activePlaylistView,
+    libraryTab,
+    likedStartOffset,
+    likedTotal,
+    likedTracks,
+    playlistStartOffset,
+    playlistTotal,
+    playlistTracks,
+  ]);
 
   const shapeRadiusClass = shape === 'round' ? 'rounded-full' : 'rounded-[44px]';
   const showMiddleLeftBack = !aodMode && screen !== 'player' && !showExitConfirm && !(screen === 'search' && showWatchKeyboard);
@@ -1668,22 +2013,43 @@ export const WatchController = memo(function WatchController({
           {screen === 'queue' && (
             <div className="w-full h-full flex flex-col pt-[26px] pb-[24px]">
               {libraryTab === 'playlists' && activePlaylistView !== null ? (
-                <div className="text-center px-[76px] pb-2.5">
-                  <h2 className="text-[17px] font-bold text-white truncate">
-                    {activePlaylistView === 'liked' ? 'Liked Songs' : activePlaylistView.name}
-                  </h2>
+                <div className="text-center px-[72px] pb-2.5">
+                  <div className="flex items-center justify-center space-x-2">
+                    <h2 className="text-[17px] font-bold text-white truncate max-w-[235px]">
+                      {activePlaylistView === 'liked' ? 'Liked Songs' : activePlaylistView.name}
+                    </h2>
+                    <button
+                      type="button"
+                      disabled={
+                        activePlaylistView === 'liked' ? likedLoading : playlistTracksLoading
+                      }
+                      onClick={
+                        activePlaylistView === 'liked'
+                          ? handleResetLikedToTop
+                          : handleResetPlaylistToTop
+                      }
+                      aria-label="Refresh track list"
+                      title="Refresh from top"
+                      className="w-[30px] h-[30px] rounded-full bg-white/[0.09] hover:bg-white/[0.17] text-[#C8CFD9] hover:text-white flex items-center justify-center shrink-0 active:scale-90 transition-colors"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${
+                          (activePlaylistView === 'liked' ? likedLoading : playlistTracksLoading)
+                            ? 'animate-spin text-[#1DB954]'
+                            : ''
+                        }`}
+                      />
+                    </button>
+                  </div>
                   <p className="mt-0.5 text-[12px] text-[#969FAE] truncate">
-                    <span className="font-mono tabular-nums">
-                      {activePlaylistView === 'liked' ? likedTotal : playlistTotal}
-                    </span>{' '}
-                    tracks
+                    <span className="font-mono tabular-nums">{activeTrackRangeLabel}</span>
                     <span className="mx-1.5 text-white/30">·</span>
                     <span>{targetDeviceLabel}</span>
                   </p>
                 </div>
               ) : (
                 <>
-                  <div className="flex items-center justify-center px-[76px] pb-2">
+                  <div className="flex items-center justify-center space-x-2 px-[70px] pb-2">
                     <div className="flex items-center p-1 rounded-xl bg-white/[0.09]">
                       <button
                         type="button"
@@ -1717,6 +2083,37 @@ export const WatchController = memo(function WatchController({
                         Queue
                       </button>
                     </div>
+
+                    <button
+                      type="button"
+                      disabled={
+                        libraryTab === 'playlists'
+                          ? playlistsLoading || likedLoading
+                          : queueLoading
+                      }
+                      onClick={() => {
+                        triggerWatchHaptic(10);
+                        if (libraryTab === 'playlists') {
+                          onRefreshPlaylists(true);
+                          onRefreshLiked(true);
+                        } else {
+                          onRefreshQueue(true);
+                        }
+                      }}
+                      aria-label={libraryTab === 'playlists' ? 'Refresh playlists' : 'Refresh queue'}
+                      title={libraryTab === 'playlists' ? 'Refresh playlists' : 'Refresh queue'}
+                      className="w-[40px] h-[40px] rounded-xl bg-white/[0.09] hover:bg-white/[0.17] text-[#C8CFD9] hover:text-white flex items-center justify-center shrink-0 active:scale-90 transition-colors"
+                    >
+                      <RefreshCw
+                        className={`w-4 h-4 ${
+                          (libraryTab === 'playlists'
+                            ? playlistsLoading || likedLoading
+                            : queueLoading)
+                            ? 'animate-spin text-[#1DB954]'
+                            : ''
+                        }`}
+                      />
+                    </button>
                   </div>
                   <div className="text-center pb-2 px-[76px] text-[12px] text-[#969FAE] truncate">
                     {libraryTab === 'playlists' ? (
@@ -1824,212 +2221,68 @@ export const WatchController = memo(function WatchController({
                       )}
                     </>
                   ) : activePlaylistView === 'liked' ? (
-                    /* LIKED SONGS TRACK LIST */
-                    likedLoading && likedTracks.length === 0 ? (
-                      <div className="py-12 flex flex-col items-center justify-center space-y-2 text-[#A4ACB8]">
-                        <Loader2 className="w-6 h-6 animate-spin text-[#1DB954]" />
-                        <span className="text-[13px]">Loading Liked Songs...</span>
-                      </div>
-                    ) : likedTracks.length === 0 ? (
-                      <div className="py-10 px-4 text-center text-[13px] text-[#A4ACB8]">
-                        {isLiveMode
+                    /* LIKED SONGS TRACK LIST (Memoized — zero re-renders on 1s progress ticks) */
+                    <TrackListView
+                      tracks={likedTracks}
+                      currentTrackId={playback.track.id}
+                      currentTrackTitle={playback.track.title}
+                      currentTrackArtist={playback.track.artist}
+                      loading={likedLoading}
+                      loadingMore={likedLoadingMore}
+                      loadingPrev={likedLoadingPrev}
+                      hasMore={likedHasMore}
+                      hasPrev={likedHasPrev}
+                      loadingLabel="Loading Liked Songs..."
+                      emptyMessage={
+                        isLiveMode
                           ? 'No Liked Songs found in your Spotify library.'
-                          : 'Tap the heart on a track or connect Spotify to browse your Liked Songs.'}
-                      </div>
-                    ) : (
-                      <>
-                        {likedTracks.map((item, idx) => {
-                          const isCurrent = isSameTrack(item, playback.track);
-                          return (
-                            <button
-                              key={item.id}
-                              type="button"
-                              data-track-current={isCurrent ? 'true' : undefined}
-                              onClick={() => {
-                                triggerWatchHaptic(12);
-                                setPlayingOrigin('liked');
-                                onSelectTrack(item, likedTracks.slice(idx + 1, idx + 25));
-                                setScreen('player');
-                              }}
-                              className={`w-full min-h-[66px] px-3 py-2.5 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
-                                isCurrent
-                                  ? 'bg-[#1DB954]/18 ring-1 ring-[#1DB954]/45'
-                                  : 'bg-white/[0.07] hover:bg-white/[0.12]'
-                              }`}
-                            >
-                              <div className="w-[46px] h-[46px] rounded-xl overflow-hidden shrink-0">
-                                <AlbumArt
-                                  src={item.artworkUrl}
-                                  alt={item.title}
-                                  btSize={84}
-                                  lazy
-                                  className="w-full h-full"
-                                />
-                              </div>
-                              <div className="min-w-0 flex-1">
-                                <p
-                                  className={`text-[15px] font-semibold truncate ${
-                                    isCurrent ? 'text-[#1DB954]' : 'text-white'
-                                  }`}
-                                >
-                                  {item.title}
-                                </p>
-                                <p className="text-[13px] text-[#A4ACB8] truncate">{item.artist}</p>
-                              </div>
-                              <span className="font-mono tabular-nums text-[12px] text-[#969FAE] shrink-0">
-                                {formatTime(item.durationMs)}
-                              </span>
-                            </button>
-                          );
-                        })}
-
-                        {likedHasMore && (
-                          <button
-                            type="button"
-                            disabled={likedLoadingMore}
-                            onClick={onLoadMoreLiked}
-                            className="w-full min-h-[52px] mt-1 rounded-2xl bg-white/[0.09] hover:bg-white/[0.15] text-[14px] font-semibold text-white flex items-center justify-center space-x-2 transition-colors"
-                          >
-                            {likedLoadingMore ? (
-                              <>
-                                <Loader2 className="w-4 h-4 animate-spin text-[#1DB954]" />
-                                <span>Loading...</span>
-                              </>
-                            ) : (
-                              <span>Load more Liked Songs</span>
-                            )}
-                          </button>
-                        )}
-                      </>
-                    )
+                          : 'Tap the heart on a track or connect Spotify to browse your Liked Songs.'
+                      }
+                      loadMoreLabel="Load more Liked Songs"
+                      onSelectItem={handleSelectLikedItem}
+                      onLoadMore={handleLoadMoreLikedClick}
+                      onLoadPrevious={handleLoadPrevLikedClick}
+                      onBackToTop={handleResetLikedToTop}
+                    />
                   ) : (
-                    /* SELECTED PLAYLIST TRACK LIST */
-                    playlistTracksLoading && playlistTracks.length === 0 ? (
-                      <div className="py-12 flex flex-col items-center justify-center space-y-2 text-[#A4ACB8]">
-                        <Loader2 className="w-6 h-6 animate-spin text-[#1DB954]" />
-                        <span className="text-[13px]">Loading tracks...</span>
-                      </div>
-                    ) : playlistTracks.length === 0 ? (
-                      <div className="py-10 px-4 text-center text-[13px] text-[#A4ACB8]">
-                        No playable tracks in this playlist.
-                      </div>
-                    ) : (
-                      <>
-                        {playlistTracks.map((item, idx) => {
-                          const isCurrent = isSameTrack(item, playback.track);
-                          return (
-                            <button
-                              key={`${item.id}-${idx}`}
-                              type="button"
-                              data-track-current={isCurrent ? 'true' : undefined}
-                              onClick={() => {
-                                triggerWatchHaptic(12);
-                                setPlayingOrigin({ type: 'playlist', playlist: activePlaylistView });
-                                onSelectTrack(
-                                  item,
-                                  playlistTracks.slice(idx + 1, idx + 25),
-                                  activePlaylistView.uri
-                                );
-                                setScreen('player');
-                              }}
-                              className={`w-full min-h-[66px] px-3 py-2.5 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
-                                isCurrent
-                                  ? 'bg-[#1DB954]/18 ring-1 ring-[#1DB954]/45'
-                                  : 'bg-white/[0.07] hover:bg-white/[0.12]'
-                              }`}
-                            >
-                              <div className="w-[46px] h-[46px] rounded-xl overflow-hidden shrink-0">
-                                <AlbumArt
-                                  src={item.artworkUrl}
-                                  alt={item.title}
-                                  btSize={84}
-                                  lazy
-                                  className="w-full h-full"
-                                />
-                              </div>
-                              <div className="min-w-0 flex-1">
-                                <p
-                                  className={`text-[15px] font-semibold truncate ${
-                                    isCurrent ? 'text-[#1DB954]' : 'text-white'
-                                  }`}
-                                >
-                                  {item.title}
-                                </p>
-                                <p className="text-[13px] text-[#A4ACB8] truncate">{item.artist}</p>
-                              </div>
-                              <span className="font-mono tabular-nums text-[12px] text-[#969FAE] shrink-0">
-                                {formatTime(item.durationMs)}
-                              </span>
-                            </button>
-                          );
-                        })}
-
-                        {playlistHasMore && (
-                          <button
-                            type="button"
-                            disabled={playlistTracksLoadingMore}
-                            onClick={() => onLoadMorePlaylistTracks(activePlaylistView.id)}
-                            className="w-full min-h-[52px] mt-1 rounded-2xl bg-white/[0.09] hover:bg-white/[0.15] text-[14px] font-semibold text-white flex items-center justify-center space-x-2 transition-colors"
-                          >
-                            {playlistTracksLoadingMore ? (
-                              <>
-                                <Loader2 className="w-4 h-4 animate-spin text-[#1DB954]" />
-                                <span>Loading...</span>
-                              </>
-                            ) : (
-                              <span>Load more tracks</span>
-                            )}
-                          </button>
-                        )}
-                      </>
-                    )
+                    /* SELECTED PLAYLIST TRACK LIST (Memoized — zero re-renders on 1s progress ticks) */
+                    <TrackListView
+                      tracks={playlistTracks}
+                      currentTrackId={playback.track.id}
+                      currentTrackTitle={playback.track.title}
+                      currentTrackArtist={playback.track.artist}
+                      loading={playlistTracksLoading}
+                      loadingMore={playlistTracksLoadingMore}
+                      loadingPrev={playlistTracksLoadingPrev}
+                      hasMore={playlistHasMore}
+                      hasPrev={playlistHasPrev}
+                      loadingLabel="Loading tracks..."
+                      emptyMessage="No playable tracks in this playlist."
+                      loadMoreLabel="Load more tracks"
+                      onSelectItem={handleSelectPlaylistItem}
+                      onLoadMore={handleLoadMorePlaylistClick}
+                      onLoadPrevious={handleLoadPrevPlaylistClick}
+                      onBackToTop={handleResetPlaylistToTop}
+                    />
                   )
                 ) : (
-                  /* QUEUE TAB */
-                  queue.map((item, idx) => {
-                    const isCurrent = isSameTrack(item, playback.track);
-                    return (
-                      <button
-                        key={`${item.id}-${idx}`}
-                        type="button"
-                        data-track-current={isCurrent ? 'true' : undefined}
-                        onClick={() => {
-                          triggerWatchHaptic(12);
-                          setPlayingOrigin('queue');
-                          onSelectTrack(item, queue.slice(idx + 1, idx + 25));
-                          setScreen('player');
-                        }}
-                        className={`w-full min-h-[66px] px-3 py-2.5 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
-                          isCurrent
-                            ? 'bg-[#1DB954]/18 ring-1 ring-[#1DB954]/45'
-                            : 'bg-white/[0.07] hover:bg-white/[0.12]'
-                        }`}
-                      >
-                        <div className="w-[46px] h-[46px] rounded-xl overflow-hidden shrink-0">
-                          <AlbumArt
-                            src={item.artworkUrl}
-                            alt={item.title}
-                            btSize={84}
-                            lazy
-                            className="w-full h-full"
-                          />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <p
-                            className={`text-[15px] font-semibold truncate ${
-                              isCurrent ? 'text-[#1DB954]' : 'text-white'
-                            }`}
-                          >
-                            {item.title}
-                          </p>
-                          <p className="text-[13px] text-[#A4ACB8] truncate">{item.artist}</p>
-                        </div>
-                        <span className="font-mono tabular-nums text-[12px] text-[#969FAE] shrink-0">
-                          {formatTime(item.durationMs)}
-                        </span>
-                      </button>
-                    );
-                  })
+                  /* QUEUE TAB (Memoized — zero re-renders on 1s progress ticks) */
+                  <TrackListView
+                    tracks={queue}
+                    currentTrackId={playback.track.id}
+                    currentTrackTitle={playback.track.title}
+                    currentTrackArtist={playback.track.artist}
+                    loading={queueLoading}
+                    loadingLabel="Loading Queue..."
+                    emptyMessage={
+                      isLiveMode
+                        ? 'No upcoming tracks in queue.'
+                        : btStatus.connected
+                          ? 'Connect Spotify to browse Queue.'
+                          : 'No upcoming tracks in queue.'
+                    }
+                    onSelectItem={handleSelectQueueItem}
+                  />
                 )}
               </div>
             </div>
@@ -2330,48 +2583,14 @@ export const WatchController = memo(function WatchController({
                       No tracks found for &ldquo;{searchQuery.trim()}&rdquo;.
                     </div>
                   ) : (
-                    searchResults.map((item) => {
-                      const isCurrent = isSameTrack(item, playback.track);
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => {
-                            triggerWatchHaptic(12);
-                            setPlayingOrigin('search');
-                            setRecentSearches(saveRecentSearch(searchQuery));
-                            onSelectTrack(item);
-                            setScreen('player');
-                          }}
-                          className={`w-full min-h-[66px] px-3 py-2.5 rounded-2xl flex items-center space-x-3 text-left transition-colors active:scale-[0.98] ${
-                            isCurrent
-                              ? 'bg-[#1DB954]/18 ring-1 ring-[#1DB954]/45'
-                              : 'bg-white/[0.07] hover:bg-white/[0.12]'
-                          }`}
-                        >
-                          <div className="w-[46px] h-[46px] rounded-xl overflow-hidden shrink-0">
-                            <AlbumArt
-                              src={item.artworkUrl}
-                              alt={item.title}
-                              btSize={84}
-                              lazy
-                              className="w-full h-full"
-                            />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <p
-                              className={`text-[15px] font-semibold truncate ${
-                                isCurrent ? 'text-[#1DB954]' : 'text-white'
-                              }`}
-                            >
-                              {item.title}
-                            </p>
-                            <p className="text-[13px] text-[#A4ACB8] truncate">{item.artist}</p>
-                          </div>
-                          <Play className="w-5 h-5 text-[#1DB954] fill-current shrink-0" />
-                        </button>
-                      );
-                    })
+                    <TrackListView
+                      tracks={searchResults}
+                      currentTrackId={playback.track.id}
+                      currentTrackTitle={playback.track.title}
+                      currentTrackArtist={playback.track.artist}
+                      actionStyle="play"
+                      onSelectItem={handleSelectSearchItem}
+                    />
                   )}
                 </div>
               )}
