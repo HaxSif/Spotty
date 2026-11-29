@@ -47,49 +47,64 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease
 
-      - name: Sign Watch Release APK
-        id: sign_watch
-        uses: r0adkll/sign-android-release@v1
+      - name: Build Galaxy S25 Phone Companion APK (assembleRelease)
+        uses: gradle/actions/setup-gradle@v4
         with:
-          releaseDirectory: android/app/build/outputs/apk/release
-          signingKeyBase64: ${{ secrets.SIGNING_KEY }}
-          alias: ${{ secrets.ALIAS }}
-          keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
-          keyPassword: ${{ secrets.KEY_PASSWORD }}
-          signedApkName: Pulse-466-Android8.apk
+          gradle-version: '8.11.1'
+
+      - name: Compile Companion Release APK
+        working-directory: companion-android
+        run: gradle assembleRelease
+
+      - name: Zipalign and Sign Both Release APKs
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          echo "$SIGNING_KEY" | base64 --decode > release.jks
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          mkdir -p release-apks
+
+          "$BUILD_TOOLS/zipalign" -p -f 4 \
+            android/app/build/outputs/apk/release/app-release-unsigned.apk \
+            android/app/build/outputs/apk/release/app-release-aligned.apk
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks release.jks \
+            --ks-key-alias "$ALIAS" \
+            --ks-pass "pass:$KEY_STORE_PASSWORD" \
+            --key-pass "pass:$KEY_PASSWORD" \
+            --out release-apks/Pulse-466-Android8.apk \
+            android/app/build/outputs/apk/release/app-release-aligned.apk
+
+          "$BUILD_TOOLS/zipalign" -p -f 4 \
+            companion-android/app/build/outputs/apk/release/app-release-unsigned.apk \
+            companion-android/app/build/outputs/apk/release/app-release-aligned.apk
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks release.jks \
+            --ks-key-alias "$ALIAS" \
+            --ks-pass "pass:$KEY_STORE_PASSWORD" \
+            --key-pass "pass:$KEY_PASSWORD" \
+            --out release-apks/Pulse-466-Phone-Companion.apk \
+            companion-android/app/build/outputs/apk/release/app-release-aligned.apk
+
+          rm -f release.jks
 
       - name: Upload Pulse-466-Android8.apk (Watch)
         uses: actions/upload-artifact@v4
         with:
           name: Pulse-466-Android8-APK
-          path: ${{ steps.sign_watch.outputs.signedReleaseFile }}
+          path: release-apks/Pulse-466-Android8.apk
           retention-days: 30
-
-      - name: Setup Gradle 8.11.1 for Phone Companion APK
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.11.1'
-
-      - name: Build Galaxy S25 Phone Companion APK (assembleRelease)
-        working-directory: companion-android
-        run: gradle assembleRelease
-
-      - name: Sign Phone Companion Release APK
-        id: sign_phone
-        uses: r0adkll/sign-android-release@v1
-        with:
-          releaseDirectory: companion-android/app/build/outputs/apk/release
-          signingKeyBase64: ${{ secrets.SIGNING_KEY }}
-          alias: ${{ secrets.ALIAS }}
-          keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
-          keyPassword: ${{ secrets.KEY_PASSWORD }}
-          signedApkName: Pulse-466-Phone-Companion.apk
 
       - name: Upload Pulse-466-Phone-Companion.apk (Phone)
         uses: actions/upload-artifact@v4
         with:
           name: Pulse-466-Phone-Companion-APK
-          path: ${{ steps.sign_phone.outputs.signedReleaseFile }}
+          path: release-apks/Pulse-466-Phone-Companion.apk
           retention-days: 30
 
       - name: Publish GitHub Release
@@ -98,5 +113,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            ${{ steps.sign_watch.outputs.signedReleaseFile }}
-            ${{ steps.sign_phone.outputs.signedReleaseFile }}
+            release-apks/Pulse-466-Android8.apk
+            release-apks/Pulse-466-Phone-Companion.apk
