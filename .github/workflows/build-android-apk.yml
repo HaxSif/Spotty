@@ -65,15 +65,6 @@ jobs:
           echo "gradle_task=${GRADLE_TASK}" >> "$GITHUB_OUTPUT"
           echo "include_default_id=${INCLUDE_DEFAULT_ID}" >> "$GITHUB_OUTPUT"
 
-      - name: Decode Android release keystore (if configured)
-        if: steps.meta.outputs.build_variant == 'release'
-        env:
-          KEYSTORE_B64: ${{ secrets.SIGNING_KEY || secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: |
-          printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "${RUNNER_TEMP}/spotty-release.jks"
-          test -s "${RUNNER_TEMP}/spotty-release.jks"
-          echo "ANDROID_KEYSTORE_PATH=${RUNNER_TEMP}/spotty-release.jks" >> "$GITHUB_ENV"
-
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -110,9 +101,6 @@ jobs:
         env:
           APP_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
           APP_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ALIAS || secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
           ./gradlew ${{ steps.meta.outputs.gradle_task }}
@@ -127,28 +115,61 @@ jobs:
         env:
           APP_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
           APP_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ALIAS || secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
         run: gradle ${{ steps.meta.outputs.gradle_task }}
 
-      - name: Verify signatures & stage named APKs
+      - name: Zipalign, Sign & Stage Named APKs
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEY || secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.KEY_STORE_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ALIAS || secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
         run: |
           mkdir -p release-apks
           VARIANT="${{ steps.meta.outputs.build_variant }}"
           VER="${{ steps.meta.outputs.version_name }}"
-          WATCH_APK="android/app/build/outputs/apk/${VARIANT}/app-${VARIANT}.apk"
-          COMPANION_APK="companion-android/app/build/outputs/apk/${VARIANT}/app-${VARIANT}.apk"
+          WATCH_DIR="android/app/build/outputs/apk/${VARIANT}"
+          COMPANION_DIR="companion-android/app/build/outputs/apk/${VARIANT}"
+          OUT_WATCH="release-apks/Spotty-Watch-${VER}.apk"
+          OUT_COMPANION="release-apks/Spotty-Companion-${VER}.apk"
 
           if [[ "${VARIANT}" == "release" ]]; then
-            BUILD_TOOLS=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)
-            "${BUILD_TOOLS}/apksigner" verify --verbose "${WATCH_APK}"
-            "${BUILD_TOOLS}/apksigner" verify --verbose "${COMPANION_APK}"
-            rm -f "${RUNNER_TEMP}/spotty-release.jks"
-          fi
+            KEYSTORE_FILE="${RUNNER_TEMP}/spotty-release.jks"
+            trap 'rm -f "${KEYSTORE_FILE}"' EXIT
+            printf '%s' "${KEYSTORE_B64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_FILE}"
+            test -s "${KEYSTORE_FILE}"
 
-          cp "${WATCH_APK}" "release-apks/Spotty-Watch-${VER}.apk"
-          cp "${COMPANION_APK}" "release-apks/Spotty-Companion-${VER}.apk"
+            BUILD_TOOLS=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)
+
+            sign_apk() {
+              local dir="$1"
+              local out_apk="$2"
+              if [[ -f "${dir}/app-release-unsigned.apk" ]]; then
+                "${BUILD_TOOLS}/zipalign" -p -f 4 \
+                  "${dir}/app-release-unsigned.apk" \
+                  "${dir}/app-release-aligned.apk"
+                "${BUILD_TOOLS}/apksigner" sign \
+                  --ks "${KEYSTORE_FILE}" \
+                  --ks-key-alias "${KEY_ALIAS}" \
+                  --ks-pass "pass:${STORE_PASS}" \
+                  --key-pass "pass:${KEY_PASS}" \
+                  --out "${out_apk}" \
+                  "${dir}/app-release-aligned.apk"
+              elif [[ -f "${dir}/app-release.apk" ]]; then
+                cp "${dir}/app-release.apk" "${out_apk}"
+              else
+                echo "Error: No release APK found in ${dir}" >&2
+                ls -la "${dir}" || true
+                exit 1
+              fi
+              "${BUILD_TOOLS}/apksigner" verify --verbose "${out_apk}"
+            }
+
+            sign_apk "${WATCH_DIR}" "${OUT_WATCH}"
+            sign_apk "${COMPANION_DIR}" "${OUT_COMPANION}"
+          else
+            cp "${WATCH_DIR}/app-debug.apk" "${OUT_WATCH}"
+            cp "${COMPANION_DIR}/app-debug.apk" "${OUT_COMPANION}"
+          fi
 
       - name: Upload Spotty Watch APK artifact
         uses: actions/upload-artifact@v4
