@@ -1,0 +1,51 @@
+name: Build Pulse 466 Android 8.0 APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21 (Android Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Build lightweight web bundle (Android 8.0 ES2018 target)
+        env:
+          VITE_SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+        run: npm run build
+
+      - name: Generate Android project & configure Android 8.0 (API 26)
+        run: |
+          npx cap add android
+          node scripts/configure-android.mjs
+          npx cap sync android
+
+      - name: Build Watch APK (assembleDebug)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload Pulse-466-Android8.apk (Watch)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pulse-466-Android8-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
