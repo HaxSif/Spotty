@@ -3,7 +3,11 @@ name: Build Pulse 466 Android 8.0 APK
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-apk:
@@ -37,17 +41,28 @@ jobs:
           node scripts/configure-android.mjs
           npx cap sync android
 
-      - name: Build Watch APK (assembleDebug)
+      - name: Build Watch APK (assembleRelease)
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleRelease
+
+      - name: Sign Watch Release APK
+        id: sign_watch
+        uses: r0adkll/sign-android-release@v1
+        with:
+          releaseDirectory: android/app/build/outputs/apk/release
+          signingKeyBase64: ${{ secrets.SIGNING_KEY }}
+          alias: ${{ secrets.ALIAS }}
+          keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
+          keyPassword: ${{ secrets.KEY_PASSWORD }}
+          signedApkName: Pulse-466-Android8.apk
 
       - name: Upload Pulse-466-Android8.apk (Watch)
         uses: actions/upload-artifact@v4
         with:
           name: Pulse-466-Android8-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ steps.sign_watch.outputs.signedReleaseFile }}
           retention-days: 30
 
       - name: Setup Gradle 8.11.1 for Phone Companion APK
@@ -55,13 +70,33 @@ jobs:
         with:
           gradle-version: '8.11.1'
 
-      - name: Build Galaxy S25 Phone Companion APK (assembleDebug)
+      - name: Build Galaxy S25 Phone Companion APK (assembleRelease)
         working-directory: companion-android
-        run: gradle assembleDebug
+        run: gradle assembleRelease
+
+      - name: Sign Phone Companion Release APK
+        id: sign_phone
+        uses: r0adkll/sign-android-release@v1
+        with:
+          releaseDirectory: companion-android/app/build/outputs/apk/release
+          signingKeyBase64: ${{ secrets.SIGNING_KEY }}
+          alias: ${{ secrets.ALIAS }}
+          keyStorePassword: ${{ secrets.KEY_STORE_PASSWORD }}
+          keyPassword: ${{ secrets.KEY_PASSWORD }}
+          signedApkName: Pulse-466-Phone-Companion.apk
 
       - name: Upload Pulse-466-Phone-Companion.apk (Phone)
         uses: actions/upload-artifact@v4
         with:
           name: Pulse-466-Phone-Companion-APK
-          path: companion-android/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ steps.sign_phone.outputs.signedReleaseFile }}
           retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            ${{ steps.sign_watch.outputs.signedReleaseFile }}
+            ${{ steps.sign_phone.outputs.signedReleaseFile }}
