@@ -1881,92 +1881,6 @@ export const WatchController = memo(function WatchController({
       {/* Mandatory 3-Second First-Launch AMOLED Splash Screen (Background BT & Spotify boot runs underneath) */}
       <SplashOverlay />
 
-      {/* Perimeter Progress Indicator (Regular Player vs Horological AOD Mod Dial) */}
-      {aodMode ? (
-        <svg
-          width={SIZE}
-          height={SIZE}
-          viewBox={`0 0 ${SIZE} ${SIZE}`}
-          className="pointer-events-none absolute inset-0 z-20"
-          aria-hidden="true"
-        >
-          {/* 60 Static Precision Horological Perimeter Ticks (memoized, no moving minute marker) */}
-          <AodDialTicks />
-
-          {/* Razor-Sharp Inner Song Progress Arc */}
-          <circle
-            cx={SIZE / 2}
-            cy={SIZE / 2}
-            r={AOD_PROGRESS_RADIUS}
-            fill="none"
-            stroke="rgba(255,255,255,0.06)"
-            strokeWidth={2}
-          />
-          <circle
-            cx={SIZE / 2}
-            cy={SIZE / 2}
-            r={AOD_PROGRESS_RADIUS}
-            fill="none"
-            stroke="rgba(29,185,84,0.82)"
-            strokeWidth={2.5}
-            strokeLinecap="round"
-            strokeDasharray={AOD_PROGRESS_CIRCUMFERENCE}
-            strokeDashoffset={AOD_PROGRESS_CIRCUMFERENCE * (1 - progressRatio)}
-            transform={`rotate(-90 ${SIZE / 2} ${SIZE / 2})`}
-            className="transition-[stroke-dashoffset] duration-300 ease-out"
-          />
-          {progressRatio > 0.005 && (
-            (() => {
-              const tip = polarToCartesian(SIZE / 2, SIZE / 2, AOD_PROGRESS_RADIUS, progressRatio * 360);
-              return <circle cx={tip.x} cy={tip.y} r={3.2} fill="#1DB954" />;
-            })()
-          )}
-        </svg>
-      ) : shape === 'round' ? (
-        <svg
-          width={SIZE}
-          height={SIZE}
-          viewBox={`0 0 ${SIZE} ${SIZE}`}
-          className="pointer-events-none absolute inset-0 z-20 -rotate-90"
-          style={{ transform: 'rotate(-90deg)' }}
-          aria-hidden="true"
-        >
-          <circle
-            cx={SIZE / 2}
-            cy={SIZE / 2}
-            r={RING_RADIUS}
-            fill="none"
-            stroke="rgba(255,255,255,0.12)"
-            strokeWidth={5}
-          />
-          <circle
-            cx={SIZE / 2}
-            cy={SIZE / 2}
-            r={RING_RADIUS}
-            fill="none"
-            stroke="#1DB954"
-            strokeWidth={5}
-            strokeLinecap="round"
-            strokeDasharray={RING_CIRCUMFERENCE}
-            strokeDashoffset={progressDashOffset}
-            className={draggingSeekMs !== null ? '' : 'transition-[stroke-dashoffset] duration-300 ease-out'}
-          />
-        </svg>
-      ) : (
-        <div
-          className="pointer-events-none absolute top-0 left-0 right-0 h-[5px] bg-white/10 z-20"
-          aria-hidden="true"
-        >
-          <div
-            className={`h-full bg-[#1DB954] origin-left ${draggingSeekMs !== null ? '' : 'transition-transform duration-300'}`}
-            style={{
-              transform: `scaleX(${progressRatio})`,
-              WebkitTransform: `scaleX(${progressRatio})`,
-            }}
-          />
-        </div>
-      )}
-
       {/* Rotary Bezel Volume HUD Overlay */}
       {!aodMode && showVolumeHud && (
         <div className="watch-hud-enter pointer-events-none absolute inset-0 z-30" aria-live="polite">
@@ -2238,7 +2152,7 @@ export const WatchController = memo(function WatchController({
           </div>
         </div>
       ) : (
-        <div className="relative z-10 w-full h-full flex flex-col">
+        <div className="relative z-10 w-full h-full flex flex-col" style={{ isolation: 'isolate' }}>
           {/* SCREEN 1: NOW PLAYING (Recalibrated for 1.75" 466×466 @ 376.58 PPI) */}
           {screen === 'player' && (
             <div className="watch-screen-enter w-full h-full flex flex-col justify-between pt-[20px] pb-[20px]">
@@ -2523,11 +2437,11 @@ export const WatchController = memo(function WatchController({
 
           {/* SCREEN 2: PLAYLISTS (with Liked Songs pinned on top) & QUEUE */}
           {screen === 'queue' && (
-            <div className="watch-screen-enter w-full h-full flex flex-col pt-[26px] pb-[24px]">
+            <div className="watch-screen-enter w-full h-full flex flex-col pt-[38px] pb-[24px]">
               {libraryTab === 'playlists' && activePlaylistView !== null ? (
                 <div className="text-center px-[72px] pb-2.5">
                   <div className="flex items-center justify-center space-x-2">
-                    <h2 className="text-[17px] font-bold text-white truncate max-w-[235px]">
+                    <h2 className="text-[17px] font-bold text-white truncate max-w-[215px]">
                       {activePlaylistView === 'liked' ? 'Liked Songs' : activePlaylistView.name}
                     </h2>
                     <button
@@ -2561,8 +2475,8 @@ export const WatchController = memo(function WatchController({
                 </div>
               ) : (
                 <>
-                  <div className="flex items-center justify-center space-x-2 px-[70px] pb-2">
-                    <div className="relative flex items-center p-1 rounded-xl bg-white/[0.09] w-[196px]">
+                  <div className="flex items-center justify-center space-x-2 px-[76px] pb-1.5">
+                    <div className="relative flex items-center p-1 rounded-xl bg-white/[0.09] w-[180px]">
                       <div
                         aria-hidden="true"
                         className="pointer-events-none absolute top-1 bottom-1 left-1 rounded-lg bg-[#1DB954] transition-transform duration-200 ease-out"
@@ -2581,7 +2495,7 @@ export const WatchController = memo(function WatchController({
                           onRefreshPlaylists();
                           onRefreshLiked();
                         }}
-                        className={`relative z-10 flex-1 min-h-[40px] px-3 rounded-lg text-[14px] font-semibold transition-colors duration-150 whitespace-nowrap ${
+                        className={`relative z-10 flex-1 min-h-[38px] px-2.5 rounded-lg text-[14px] font-semibold transition-colors duration-150 whitespace-nowrap ${
                           libraryTab === 'playlists'
                             ? 'text-black'
                             : 'text-[#C2C9D4] hover:text-white'
@@ -2597,7 +2511,7 @@ export const WatchController = memo(function WatchController({
                           setActivePlaylistView(null);
                           onRefreshQueue();
                         }}
-                        className={`relative z-10 flex-1 min-h-[40px] px-3 rounded-lg text-[14px] font-semibold transition-colors duration-150 whitespace-nowrap ${
+                        className={`relative z-10 flex-1 min-h-[38px] px-2.5 rounded-lg text-[14px] font-semibold transition-colors duration-150 whitespace-nowrap ${
                           libraryTab === 'queue'
                             ? 'text-black'
                             : 'text-[#C2C9D4] hover:text-white'
@@ -2625,7 +2539,7 @@ export const WatchController = memo(function WatchController({
                       }}
                       aria-label={libraryTab === 'playlists' ? 'Refresh playlists' : 'Refresh queue'}
                       title={libraryTab === 'playlists' ? 'Refresh playlists' : 'Refresh queue'}
-                      className="w-[40px] h-[40px] rounded-xl bg-white/[0.09] hover:bg-white/[0.17] text-[#C8CFD9] hover:text-white flex items-center justify-center shrink-0 active:scale-90 transition-colors"
+                      className="w-[38px] h-[38px] rounded-xl bg-white/[0.09] hover:bg-white/[0.17] text-[#C8CFD9] hover:text-white flex items-center justify-center shrink-0 active:scale-90 transition-colors"
                     >
                       <RefreshCw
                         className={`w-4 h-4 ${
@@ -2663,7 +2577,7 @@ export const WatchController = memo(function WatchController({
                 onScroll={(e) => {
                   savedScrollTopRef.current[activeLibraryScrollKey] = e.currentTarget.scrollTop;
                 }}
-                className={`relative watch-scroll flex-1 overflow-y-auto pl-[68px] pr-[34px] pb-[58px] space-y-2.5 ${
+                className={`relative watch-scroll flex-1 overflow-y-auto pl-[68px] pr-[40px] pb-[58px] space-y-2.5 ${
                   libraryTab === 'playlists' && activePlaylistView !== null
                     ? 'watch-drill-enter'
                     : libraryNavDirRef.current === 'back'
@@ -3531,6 +3445,112 @@ export const WatchController = memo(function WatchController({
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Perimeter Progress Indicator (rendered AFTER screen content + GPU-promoted so cards always stay strictly underneath) */}
+      {aodMode ? (
+        <svg
+          width={SIZE}
+          height={SIZE}
+          viewBox={`0 0 ${SIZE} ${SIZE}`}
+          className="pointer-events-none absolute inset-0 z-20"
+          style={{
+            transform: 'translate3d(0, 0, 0)',
+            WebkitTransform: 'translate3d(0, 0, 0)',
+          }}
+          aria-hidden="true"
+        >
+          {/* 60 Static Precision Horological Perimeter Ticks (memoized, no moving minute marker) */}
+          <AodDialTicks />
+
+          {/* Razor-Sharp Inner Song Progress Arc */}
+          <circle
+            cx={SIZE / 2}
+            cy={SIZE / 2}
+            r={AOD_PROGRESS_RADIUS}
+            fill="none"
+            stroke="rgba(255,255,255,0.06)"
+            strokeWidth={2}
+          />
+          <circle
+            cx={SIZE / 2}
+            cy={SIZE / 2}
+            r={AOD_PROGRESS_RADIUS}
+            fill="none"
+            stroke="rgba(29,185,84,0.82)"
+            strokeWidth={2.5}
+            strokeLinecap="round"
+            strokeDasharray={AOD_PROGRESS_CIRCUMFERENCE}
+            strokeDashoffset={AOD_PROGRESS_CIRCUMFERENCE * (1 - progressRatio)}
+            transform={`rotate(-90 ${SIZE / 2} ${SIZE / 2})`}
+            className="transition-[stroke-dashoffset] duration-300 ease-out"
+          />
+          {progressRatio > 0.005 && (
+            (() => {
+              const tip = polarToCartesian(SIZE / 2, SIZE / 2, AOD_PROGRESS_RADIUS, progressRatio * 360);
+              return <circle cx={tip.x} cy={tip.y} r={3.2} fill="#1DB954" />;
+            })()
+          )}
+        </svg>
+      ) : shape === 'round' ? (
+        <svg
+          width={SIZE}
+          height={SIZE}
+          viewBox={`0 0 ${SIZE} ${SIZE}`}
+          className="pointer-events-none absolute inset-0 z-20"
+          style={{
+            transform: 'rotate(-90deg) translate3d(0, 0, 0)',
+            WebkitTransform: 'rotate(-90deg) translate3d(0, 0, 0)',
+          }}
+          aria-hidden="true"
+        >
+          {/* Solid pure-black outer bezel mask (r = 222.5..233.5) keeps scrolling cards cleanly beneath the ring */}
+          <circle
+            cx={SIZE / 2}
+            cy={SIZE / 2}
+            r={228}
+            fill="none"
+            stroke="#000000"
+            strokeWidth={11}
+          />
+          <circle
+            cx={SIZE / 2}
+            cy={SIZE / 2}
+            r={RING_RADIUS}
+            fill="none"
+            stroke="rgba(255,255,255,0.12)"
+            strokeWidth={5}
+          />
+          <circle
+            cx={SIZE / 2}
+            cy={SIZE / 2}
+            r={RING_RADIUS}
+            fill="none"
+            stroke="#1DB954"
+            strokeWidth={5}
+            strokeLinecap="round"
+            strokeDasharray={RING_CIRCUMFERENCE}
+            strokeDashoffset={progressDashOffset}
+            className={draggingSeekMs !== null ? '' : 'transition-[stroke-dashoffset] duration-300 ease-out'}
+          />
+        </svg>
+      ) : (
+        <div
+          className="pointer-events-none absolute top-0 left-0 right-0 h-[5px] bg-white/10 z-20"
+          style={{
+            transform: 'translate3d(0, 0, 0)',
+            WebkitTransform: 'translate3d(0, 0, 0)',
+          }}
+          aria-hidden="true"
+        >
+          <div
+            className={`h-full bg-[#1DB954] origin-left ${draggingSeekMs !== null ? '' : 'transition-transform duration-300'}`}
+            style={{
+              transform: `scaleX(${progressRatio})`,
+              WebkitTransform: `scaleX(${progressRatio})`,
+            }}
+          />
         </div>
       )}
     </div>
