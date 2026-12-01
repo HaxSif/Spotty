@@ -1724,7 +1724,7 @@ export function useSpotifyController(options?: {
     previewTrackIndexRef.current = previewTrackIndex;
   }, [btState, isAuthenticated, isBtConnected, likedPreviewIds, liveState, previewTrackIndex]);
 
-  // Stable local progress ticker (1s on Player, 5s in AOD, 0Hz while browsing Lists/Search/Volume/Devices)
+  // Stable local progress ticker (1s on Player, 15s in AOD, 0Hz while browsing Lists/Search/Volume/Devices)
   useEffect(() => {
     if (pauseProgressTick) {
       progressPausedAtRef.current = Date.now();
@@ -1778,7 +1778,7 @@ export function useSpotifyController(options?: {
       }
     }
 
-    const tickMs = aodMode ? 5000 : 1000;
+    const tickMs = aodMode ? 15_000 : 1000;
     const timer = window.setInterval(() => {
       if (!isAppActiveRef.current) return;
 

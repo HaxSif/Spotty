@@ -185,11 +185,24 @@ jobs:
           path: release-apks/Spotty-Companion-*.apk
           retention-days: 30
 
+      - name: Locate curated release notes
+        if: steps.meta.outputs.is_tag == 'true'
+        id: notes
+        run: |
+          NOTES_FILE="docs/releases/${GITHUB_REF_NAME}.md"
+          if [[ -f "${NOTES_FILE}" ]]; then
+            echo "body_path=${NOTES_FILE}" >> "$GITHUB_OUTPUT"
+          else
+            echo "body_path=" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish GitHub Release (on v* tags)
         if: steps.meta.outputs.is_tag == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: Spotty v${{ steps.meta.outputs.version_name }}
+          body_path: ${{ steps.notes.outputs.body_path }}
+          generate_release_notes: ${{ steps.notes.outputs.body_path == '' }}
           files: |
             release-apks/Spotty-Watch-*.apk
             release-apks/Spotty-Companion-*.apk

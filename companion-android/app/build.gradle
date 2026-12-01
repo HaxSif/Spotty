@@ -10,8 +10,10 @@ android {
         applicationId "com.pulse466.companion"
         minSdk 26
         targetSdk 35
-        versionCode 1
-        versionName "1.0.0"
+        def envCode = System.getenv("APP_VERSION_CODE")
+        def envName = System.getenv("APP_VERSION_NAME")
+        versionCode(envCode?.isInteger() ? Math.max(2, envCode.toInteger()) : 2)
+        versionName(envName ?: "1.0.1")
     }
 
     buildTypes {

@@ -17,6 +17,23 @@ if (fs.existsSync(variablesPath)) {
   console.log('Configured minSdkVersion = 26 (Android 8.0) in android/variables.gradle');
 }
 
+// 1b. Stamp Watch APK versionCode / versionName (1.0.1 default, overridden by CI tags via APP_VERSION_*)
+const appBuildGradlePath = path.join(androidDir, 'app/build.gradle');
+if (fs.existsSync(appBuildGradlePath)) {
+  let appGradle = fs.readFileSync(appBuildGradlePath, 'utf8');
+  appGradle = appGradle
+    .replace(
+      /versionCode\s+\d+/,
+      'versionCode(System.getenv("APP_VERSION_CODE")?.isInteger() ? Math.max(2, System.getenv("APP_VERSION_CODE").toInteger()) : 2)'
+    )
+    .replace(
+      /versionName\s+"[^"]*"/,
+      'versionName(System.getenv("APP_VERSION_NAME") ?: "1.0.1")'
+    );
+  fs.writeFileSync(appBuildGradlePath, appGradle, 'utf8');
+  console.log('Configured versionCode/versionName (1.0.1 + CI env override) in android/app/build.gradle');
+}
+
 // 2. Patch AndroidManifest.xml with security hardening, singleTask launchMode, and pulse466://callback deep link
 const manifestPath = path.join(androidDir, 'app/src/main/AndroidManifest.xml');
 if (fs.existsSync(manifestPath)) {

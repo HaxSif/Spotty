@@ -297,7 +297,7 @@ function getClockSnapshot(date: Date): ClockSnapshot {
 
 /**
  * Static 60-tick horological perimeter dial for AOD MODE.
- * Rendered once via React.memo (zero SVG diffing on 5-second progress ticks).
+ * Rendered once via React.memo (zero SVG diffing on 15-second progress ticks).
  */
 const AodDialTicks = memo(function AodDialTicks() {
   return (
@@ -3484,7 +3484,6 @@ export const WatchController = memo(function WatchController({
             strokeDasharray={AOD_PROGRESS_CIRCUMFERENCE}
             strokeDashoffset={AOD_PROGRESS_CIRCUMFERENCE * (1 - progressRatio)}
             transform={`rotate(-90 ${SIZE / 2} ${SIZE / 2})`}
-            className="transition-[stroke-dashoffset] duration-300 ease-out"
           />
           {progressRatio > 0.005 && (
             (() => {
@@ -3532,7 +3531,6 @@ export const WatchController = memo(function WatchController({
             strokeLinecap="round"
             strokeDasharray={RING_CIRCUMFERENCE}
             strokeDashoffset={progressDashOffset}
-            className={draggingSeekMs !== null ? '' : 'transition-[stroke-dashoffset] duration-300 ease-out'}
           />
         </svg>
       ) : (
