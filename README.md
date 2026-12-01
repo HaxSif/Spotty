@@ -111,7 +111,7 @@ Have a question, bug report, feature suggestion, or need help setting up Spotty 
 
 ## Building from Source & Automated Releases
 
-This repository includes a GitHub Actions workflow (`.github/workflows/build-android-apk.yml`) that compiles and signs both APKs using Android SDK `zipalign` + `apksigner` and publishes a GitHub Release automatically on `v*` tags.
+This repository includes a GitHub Actions workflow (`.github/workflows/build-android-apk.yml`) that compiles and signs both APKs using Android SDK `zipalign` + `apksigner` and publishes a GitHub Release automatically on version tags (e.g. `1.0.1`).
 
 ### Local Development
 ```bash
@@ -124,8 +124,8 @@ npm run lint      # TypeScript type-check
 ### Signed GitHub Releases (Optional Secrets)
 Add these repository secrets in **Settings → Secrets and variables → Actions** (`SIGNING_KEY`, `KEY_STORE_PASSWORD`, `ALIAS`, `KEY_PASSWORD`), then push a tag:
 ```bash
-git tag v1.0.1
-git push origin v1.0.1
+git tag 1.0.1
+git push origin 1.0.1
 ```
 
 ---

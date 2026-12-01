@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, master]
     tags:
+      - '[0-9]*'
       - 'v*'
   workflow_dispatch:
     inputs:
@@ -34,7 +35,7 @@ jobs:
         run: |
           IS_TAG="false"
           VERSION_NAME="dev-${GITHUB_SHA::7}"
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             IS_TAG="true"
             VERSION_NAME="${GITHUB_REF_NAME#v}"
           fi
@@ -188,19 +189,26 @@ jobs:
       - name: Locate curated release notes
         if: steps.meta.outputs.is_tag == 'true'
         id: notes
+        env:
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
         run: |
-          NOTES_FILE="docs/releases/${GITHUB_REF_NAME}.md"
-          if [[ -f "${NOTES_FILE}" ]]; then
-            echo "body_path=${NOTES_FILE}" >> "$GITHUB_OUTPUT"
-          else
-            echo "body_path=" >> "$GITHUB_OUTPUT"
-          fi
+          BODY_PATH=""
+          for CANDIDATE in \
+            "docs/releases/${VERSION_NAME}.md" \
+            "docs/releases/${GITHUB_REF_NAME}.md" \
+            "docs/releases/v${VERSION_NAME}.md"; do
+            if [[ -f "${CANDIDATE}" ]]; then
+              BODY_PATH="${CANDIDATE}"
+              break
+            fi
+          done
+          echo "body_path=${BODY_PATH}" >> "$GITHUB_OUTPUT"
 
-      - name: Publish GitHub Release (on v* tags)
+      - name: Publish GitHub Release (on version tags)
         if: steps.meta.outputs.is_tag == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          name: Spotty v${{ steps.meta.outputs.version_name }}
+          name: Spotty ${{ steps.meta.outputs.version_name }}
           body_path: ${{ steps.notes.outputs.body_path }}
           generate_release_notes: ${{ steps.notes.outputs.body_path == '' }}
           files: |
