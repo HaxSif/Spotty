@@ -13,6 +13,10 @@ on:
         required: false
         type: boolean
         default: false
+      version_override:
+        description: 'Version to build (e.g., 1.0.1)'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -35,9 +39,12 @@ jobs:
         run: |
           IS_TAG="false"
           VERSION_NAME="dev-${GITHUB_SHA::7}"
+          
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             IS_TAG="true"
             VERSION_NAME="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.version_override }}" ]]; then
+            VERSION_NAME="${{ inputs.version_override }}"
           fi
 
           # Never embed personal Spotify Client ID into public tagged releases
